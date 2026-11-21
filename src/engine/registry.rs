@@ -1,8 +1,6 @@
-use crate::config::{AppConfig, EngineKind, ModelConfig};
-use crate::engine::header_prober::{
-    builtin_alias_matches, engine_label, probe_model_bundle, ModelTask,
-};
+use crate::config::{AppConfig, ModelConfig};
 use crate::engine::session::{inspect_or_fallback, resolve_model_and_tokenizer_path, ModelSession};
+use crate::engine::task::{builtin_alias_matches, ModelTask};
 use crate::error::AppError;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -51,7 +49,6 @@ struct ModelEntry {
     load_generation: AtomicU64,
     estimated_memory_mb: usize,
     task: ModelTask,
-    engine_kind: EngineKind,
 }
 
 impl ModelEntry {
@@ -94,7 +91,7 @@ impl ModelEntry {
             })
             .unwrap_or(512)
             });
-        let (task, engine_kind) = classify_configured_model(&config);
+        let task = classify_configured_model(&config);
         Self {
             config,
             runtime: Mutex::new(ModelRuntime {
@@ -107,7 +104,6 @@ impl ModelEntry {
             load_generation: AtomicU64::new(0),
             estimated_memory_mb,
             task,
-            engine_kind,
         }
     }
 }
@@ -143,7 +139,7 @@ fn cached_engine_bytes(config: &ModelConfig) -> Option<u64> {
         .max()
 }
 
-fn classify_configured_model(config: &ModelConfig) -> (ModelTask, EngineKind) {
+fn classify_configured_model(config: &ModelConfig) -> ModelTask {
     let configured_task = config.task.or_else(|| {
         config
             .decision_contract
@@ -151,21 +147,22 @@ fn classify_configured_model(config: &ModelConfig) -> (ModelTask, EngineKind) {
             .map(|_| ModelTask::Decision)
     });
     let Ok((path, _)) = resolve_model_and_tokenizer_path(config) else {
-        return (
-            crate::engine::task::resolve_task(configured_task, None, &[], &[], config.alias.as_deref()),
-            EngineKind::OneShot,
+        return crate::engine::task::resolve_task(
+            configured_task,
+            None,
+            &[],
+            &[],
+            config.alias.as_deref(),
         );
     };
     let inspection = inspect_or_fallback(&path, config);
-    let probe = probe_model_bundle(&path, Some(&inspection), config.engine_kind);
-    let task = crate::engine::task::resolve_task(
+    crate::engine::task::resolve_task(
         configured_task,
         Some(&path),
         &inspection.inputs,
         &inspection.outputs,
         config.alias.as_deref(),
-    );
-    (task, probe.kind)
+    )
 }
 
 pub struct ModelLease {
@@ -662,7 +659,7 @@ impl ModelRegistry {
                         .session
                         .as_ref()
                         .and_then(|session| session.precision().map(|value| value.to_string())),
-                    engine: engine_label(entry.engine_kind).to_string(),
+                    engine: "onnxruntime".to_string(),
                     error: runtime.load_error.clone(),
                 }
             })

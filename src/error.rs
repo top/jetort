@@ -29,9 +29,6 @@ pub enum AppError {
     #[error("Tokenizer error: {0}")]
     Tokenizer(String),
 
-    #[error("Context length exceeded: {0}")]
-    ContextLengthExceeded(String),
-
     #[error("Internal runtime error: {0}")]
     Internal(String),
 
@@ -90,9 +87,6 @@ impl IntoResponse for AppError {
                 None,
                 None,
             ),
-            AppError::ContextLengthExceeded(msg) => {
-                (StatusCode::BAD_REQUEST, msg.clone(), None, None, None)
-            }
             AppError::Config(msg) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Server configuration failure: {}", msg),

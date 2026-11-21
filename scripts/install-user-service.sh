@@ -44,9 +44,16 @@ SERVICE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 SERVICE_FILE="$SERVICE_DIR/jetort.service"
 mkdir -p "$SERVICE_DIR"
 
+ARCH_LIB_DIR="/usr/lib/$(uname -m)-linux-gnu"
+SERVICE_LD_PATH="/usr/local/cuda/lib64:/usr/local/lib"
+if [ -d "$ARCH_LIB_DIR" ]; then
+    SERVICE_LD_PATH="/usr/local/cuda/lib64:$ARCH_LIB_DIR:/usr/local/lib"
+fi
+
 sed \
     -e "s|@PROJECT_ROOT@|$PROJECT_ROOT|g" \
     -e "s|@JETORT_BIN@|$TARGET_BIN|g" \
+    -e "s|@LD_LIBRARY_PATH@|$SERVICE_LD_PATH|g" \
     "$SCRIPT_DIR/jetort.service" > "$SERVICE_FILE"
 
 systemctl --user daemon-reload

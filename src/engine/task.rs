@@ -349,6 +349,17 @@ pub fn resolve_task(
     ModelTask::Custom
 }
 
+/// Built-in OpenAI compatibility aliases (`whisper-1` -> ASR, `text-embedding-*` -> Embedding).
+pub fn builtin_alias_matches(requested: &str, task: ModelTask) -> bool {
+    if requested.eq_ignore_ascii_case("whisper-1") || requested.eq_ignore_ascii_case("whisper") {
+        return task == ModelTask::Asr;
+    }
+    if requested.starts_with("text-embedding-") {
+        return task == ModelTask::Embedding;
+    }
+    false
+}
+
 /// Returns the primary endpoints exposed for a given ModelTask.
 pub fn endpoints_for_task(task: ModelTask) -> Vec<String> {
     match task {
@@ -425,5 +436,24 @@ mod tests {
 
         let task = detect_task_from_tensors(&inputs, &outputs);
         assert_eq!(task, Some(ModelTask::Decision));
+    }
+
+    #[test]
+    fn alias_matches_task_only() {
+        assert!(builtin_alias_matches(
+            "text-embedding-ada-002",
+            ModelTask::Embedding
+        ));
+        assert!(!builtin_alias_matches(
+            "text-embedding-3-small",
+            ModelTask::Asr
+        ));
+        assert!(!builtin_alias_matches(
+            "text-embedding-3-small",
+            ModelTask::Custom
+        ));
+        assert!(builtin_alias_matches("whisper-1", ModelTask::Asr));
+        assert!(!builtin_alias_matches("whisper-1", ModelTask::Embedding));
+        assert!(!builtin_alias_matches("whisper", ModelTask::Custom));
     }
 }

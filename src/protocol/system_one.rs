@@ -91,13 +91,6 @@ pub struct SystemOneUsage {
     pub output_tokens: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TypeSafeModelCard {
-    pub name: String,
-    pub description: String,
-    pub release_date: String,
-}
-
 pub fn validate_request_shape(request: &SystemOneRequest) -> Result<(), AppError> {
     if request.model.trim().is_empty() {
         return Err(AppError::Unprocessable(
@@ -288,10 +281,33 @@ pub fn d1_prompt(
     aliases: &[String],
     bos: &str,
 ) -> String {
-    let state_text = match state {
+    d1_prompt_with_lead(state, question, aliases, bos, "")
+}
+
+fn d1_text(value: &Value) -> String {
+    match value {
         Value::String(value) => value.clone(),
         Value::Null => String::new(),
-        value => format!("{}\n\n", serde_json::to_string_pretty(value).unwrap_or_default()),
+        value => serde_json::to_string(value).unwrap_or_default(),
+    }
+}
+
+/// Variant of `d1_prompt` that inserts an optional assistant prefill `lead`
+/// (such as `<think></think>` for LFM3/thinking templates) right after `<|im_start|>assistant\n`.
+pub fn d1_prompt_with_lead(
+    state: &Value,
+    question: &SystemOneQuestion,
+    aliases: &[String],
+    bos: &str,
+    lead: &str,
+) -> String {
+    let state_prefix = match state {
+        Value::Null => String::new(),
+        Value::String(value) => format!("{value}\n\n\nQUESTION:\n"),
+        value => format!(
+            "{}\n\n\nQUESTION:\n",
+            serde_json::to_string_pretty(value).unwrap_or_default()
+        ),
     };
     let mut body = match question {
         SystemOneQuestion::Choice { instructions, criteria } => {
@@ -300,24 +316,24 @@ pub fn d1_prompt(
                 let text = if description.is_null() {
                     label.replace('_', " ")
                 } else {
-                    entry_text(description)
+                    d1_text(description)
                 };
                 lines.push(format!("{code} {text}"));
             }
             format!(
                 "{}\n\nOptions:\n{}\n\nReply with the option code only.",
-                entry_text(instructions),
+                d1_text(instructions),
                 lines.join("\n")
             )
         }
         SystemOneQuestion::Noul { instructions, criteria } => {
-            let mut text = entry_text(instructions);
+            let mut text = d1_text(instructions);
             if let Some(criteria) = criteria {
                 if !criteria.true_value.is_null() {
-                    text.push_str(&format!("\nYes: {}", entry_text(&criteria.true_value)));
+                    text.push_str(&format!("\nYes: {}", d1_text(&criteria.true_value)));
                 }
                 if !criteria.false_value.is_null() {
-                    text.push_str(&format!("\nNo: {}", entry_text(&criteria.false_value)));
+                    text.push_str(&format!("\nNo: {}", d1_text(&criteria.false_value)));
                 }
             }
             format!("{text}\n\nReply with yes or no only.")
@@ -326,22 +342,19 @@ pub fn d1_prompt(
             let legend = criteria
                 .iter()
                 .enumerate()
-                .map(|(index, value)| format!("{index} {}", entry_text(value)))
+                .map(|(index, value)| format!("{index} {}", d1_text(value)))
                 .collect::<Vec<_>>()
                 .join("\n");
             format!(
                 "{}\n\n{}\n\nReply with a single digit 0-{} only.",
-                entry_text(instructions),
+                d1_text(instructions),
                 legend,
                 criteria.len().saturating_sub(1)
             )
         }
     };
-    body = format!("{body}<|im_end|>\n<|im_start|>assistant\n");
-    format!(
-        "{bos}<|im_start|>user\n{}QUESTION:\n{}",
-        state_text, body
-    )
+    body = format!("{body}<|im_end|>\n<|im_start|>assistant\n{lead}");
+    format!("{bos}<|im_start|>user\n{state_prefix}{body}")
 }
 
 pub fn d1_aliases(question: &SystemOneQuestion) -> Vec<String> {
@@ -788,5 +801,36 @@ mod tests {
         assert!(prompt.starts_with("<|startoftext|><|im_start|>user"));
         assert!(prompt.contains("QUESTION:"));
         assert!(prompt.ends_with("<|im_start|>assistant\n"));
+    }
+
+    #[test]
+    fn renders_d1_prompt_with_lead_and_string_or_null_state() {
+        let q = SystemOneQuestion::Noul {
+            instructions: json!("Is this urgent?"),
+            criteria: None,
+        };
+        let prompt = d1_prompt_with_lead(
+            &json!("System is down."),
+            &q,
+            &[],
+            "<|startoftext|>",
+            "<think></think>",
+        );
+        assert_eq!(
+            prompt,
+            "<|startoftext|><|im_start|>user\nSystem is down.\n\n\nQUESTION:\nIs this urgent?\n\nReply with yes or no only.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
+
+        let null_prompt = d1_prompt_with_lead(
+            &Value::Null,
+            &q,
+            &[],
+            "",
+            "<think></think>",
+        );
+        assert_eq!(
+            null_prompt,
+            "<|im_start|>user\nIs this urgent?\n\nReply with yes or no only.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
     }
 }

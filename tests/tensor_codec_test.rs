@@ -753,35 +753,68 @@ fn test_comprehensive_onnx_model_inspection() {
 }
 
 #[test]
-fn test_header_prober_bundle_and_paradigm_detection() {
-    use jetort::config::EngineKind;
-    use jetort::engine::header_prober::probe_model_bundle;
-    use std::fs::File;
-    use std::io::Write;
+fn test_kv_cache_graph_rejected() {
+    use jetort::engine::onnx_introspect::{
+        has_paired_kv_cache, OnnxDim, OnnxInputTensorInfo, OnnxModelInspection, QuantizationKind,
+    };
+    use std::collections::{HashMap, HashSet};
 
-    let dir = std::env::temp_dir().join(format!("test_bundle_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let kv_inspection = OnnxModelInspection {
+        ir_version: Some(8),
+        opset_version: Some(19),
+        producer_name: Some("test".to_string()),
+        producer_version: None,
+        metadata_props: HashMap::new(),
+        inputs: vec![
+            OnnxInputTensorInfo {
+                name: "input_ids".to_string(),
+                elem_type: 7,
+                dims: vec![OnnxDim::Fixed(1), OnnxDim::Dynamic("seq".to_string())],
+            },
+            OnnxInputTensorInfo {
+                name: "past_key_values.0.key".to_string(),
+                elem_type: 1,
+                dims: vec![OnnxDim::Fixed(1), OnnxDim::Dynamic("seq".to_string())],
+            },
+        ],
+        outputs: vec![
+            OnnxInputTensorInfo {
+                name: "logits".to_string(),
+                elem_type: 1,
+                dims: vec![OnnxDim::Fixed(1), OnnxDim::Dynamic("seq".to_string())],
+            },
+            OnnxInputTensorInfo {
+                name: "present.0.key".to_string(),
+                elem_type: 1,
+                dims: vec![OnnxDim::Fixed(1), OnnxDim::Dynamic("seq".to_string())],
+            },
+        ],
+        op_types: HashSet::new(),
+        quantization_kind: QuantizationKind::None,
+        has_uppercase_einsum: false,
+        is_audio_model: false,
+        recommended_provider: "CPU".to_string(),
+        candidate_providers: vec!["CPU".to_string()],
+        trt_compilation_feasible: true,
+        trt_skip_reason: None,
+        synthesized_profiles: None,
+    };
+    assert!(has_paired_kv_cache(&kv_inspection));
 
-    let model_path = dir.join("model.onnx");
-    let mut f = File::create(&model_path).unwrap();
-    f.write_all(b"dummy onnx content").unwrap();
-
-    let probe = probe_model_bundle(&model_path, None, None);
-    assert_eq!(probe.kind, EngineKind::OneShot);
-    assert!(!probe.has_genai_config);
-
-    // A genai_config.json that does not describe a decoder loop stays one-shot.
-    let genai_cfg_path = dir.join("genai_config.json");
-    let mut cfg_f = File::create(&genai_cfg_path).unwrap();
-    cfg_f.write_all(b"{\"model\": {}}").unwrap();
-
-    let probe2 = probe_model_bundle(&model_path, None, None);
-    assert_eq!(probe2.kind, EngineKind::OneShot);
-    assert!(probe2.has_genai_config);
-    assert!(!probe2.genai_config_substantive);
-
-    // Clean up
-    let _ = std::fs::remove_dir_all(&dir);
+    let oneshot_inspection = OnnxModelInspection {
+        inputs: vec![OnnxInputTensorInfo {
+            name: "input_ids".to_string(),
+            elem_type: 7,
+            dims: vec![OnnxDim::Fixed(1), OnnxDim::Dynamic("seq".to_string())],
+        }],
+        outputs: vec![OnnxInputTensorInfo {
+            name: "sentence_embedding".to_string(),
+            elem_type: 1,
+            dims: vec![OnnxDim::Fixed(1), OnnxDim::Fixed(384)],
+        }],
+        ..kv_inspection
+    };
+    assert!(!has_paired_kv_cache(&oneshot_inspection));
 }
 
 #[test]

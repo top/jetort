@@ -5,14 +5,12 @@ Checks an ONNX model or bundle directory for:
 - Explicit INT8-QDQ nodes (QuantizeLinear & DequantizeLinear)
 - Illegal CPU-dynamic quantization nodes (MatMulInteger, DynamicQuantizeLinear)
 - Uppercase Einsum equation compatibility
-- Metadata properties (jetort.framework_type, jetort.quant_type)
-- Companion configuration integrity (genai_config.json, tokenizer.json)
+- Paired KV-cache tensors (unsupported autoregressive decoder graphs)
+- Companion configuration integrity (tokenizer.json, config.json)
 """
 
-import sys
-import os
-import json
 import argparse
+import sys
 from pathlib import Path
 
 try:
@@ -22,9 +20,9 @@ except ImportError:
 
 
 def check_onnx_model(model_path: Path):
-    print(f"\n==================================================================")
+    print("\n==================================================================")
     print(f"🔍 Validating ONNX Model: {model_path}")
-    print(f"==================================================================")
+    print("==================================================================")
 
     if not model_path.exists():
         print(f"❌ Error: File '{model_path}' does not exist.")
@@ -37,7 +35,7 @@ def check_onnx_model(model_path: Path):
         print("⚠️ Warning: 'onnx' Python package is not installed. Performing fast byte inspection.")
         with open(model_path, "rb") as f:
             header_sample = f.read(16 * 1024 * 1024)
-        
+
         has_q = b"QuantizeLinear" in header_sample
         has_dq = b"DequantizeLinear" in header_sample
         has_dyn = b"DynamicQuantizeLinear" in header_sample or b"MatMulInteger" in header_sample
@@ -50,7 +48,6 @@ def check_onnx_model(model_path: Path):
             print("   ✨ INT8-QDQ signature detected: Compatible with TensorRT and CPU VNNI.")
         return True
 
-    # Full protobuf analysis
     try:
         model = onnx.load(str(model_path), load_external_data=False)
     except Exception as e:
@@ -60,13 +57,22 @@ def check_onnx_model(model_path: Path):
     print(f"📋 ONNX IR Version: {model.ir_version}")
     print(f"📋 Producer: {model.producer_name} ({model.producer_version})")
 
-    # Metadata Props
     metadata = {prop.key: prop.value for prop in model.metadata_props}
     print(f"🏷️ Metadata Properties ({len(metadata)} entries):")
     for k, v in metadata.items():
         print(f"   • {k}: {v}")
 
-    # Inspect Node Operators
+    has_past = any(
+        inp.name.lower().startswith(("past_key_values", "past_key."))
+        for inp in model.graph.input
+    )
+    has_present = any(
+        out.name.lower().startswith("present")
+        for out in model.graph.output
+    )
+    if has_past and has_present:
+        print("   ❌ UNSUPPORTED: Graph contains paired KV-cache tensors (past_key_values / present). JetOrt only supports non-autoregressive models.")
+
     op_counts = {}
     has_uppercase_einsum = False
     for node in model.graph.node:
@@ -89,12 +95,13 @@ def check_onnx_model(model_path: Path):
     print(f"   • MatMulInteger:     {matmul_int_count}")
     print(f"   • DynamicQuantize:   {dyn_q_count}")
 
-    # Verdict
     is_qdq = q_count > 0 and dq_count > 0 and matmul_int_count == 0
     is_cpu_dyn = matmul_int_count > 0 or dyn_q_count > 0
 
     print("\n🎯 Compatibility Verdict:")
-    if is_qdq:
+    if has_past and has_present:
+        print("   ❌ REJECTED: Autoregressive KV-cache graph is not supported by JetOrt.")
+    elif is_qdq:
         print("   ✅ PASS: Pure INT8-QDQ graph. Fully compatible with TensorRT acceleration and CPU VNNI fallback.")
     elif is_cpu_dyn:
         print("   ⚠️ CPU-Only: Model uses CPU dynamic quantization. TensorRT will reject compilation.")
@@ -104,50 +111,25 @@ def check_onnx_model(model_path: Path):
     if has_uppercase_einsum:
         print("   ⚠️ Notice: Uppercase characters detected in Einsum equations. JetOrt will automatically sanitize this on cold load.")
 
-    return True
+    return not (has_past and has_present)
 
 
 def check_bundle_directory(bundle_dir: Path):
-    print(f"\n==================================================================")
+    print("\n==================================================================")
     print(f"📁 Validating JetOrt Model Bundle: {bundle_dir}")
-    print(f"==================================================================")
+    print("==================================================================")
 
     model_file = bundle_dir / "model.onnx"
-    genai_cfg = bundle_dir / "genai_config.json"
     tok_json = bundle_dir / "tokenizer.json"
     tok_cfg = bundle_dir / "tokenizer_config.json"
-    vision_enc = bundle_dir / "vision_encoder.onnx"
 
     print("📄 Bundle Structure Audit:")
     print(f"   • model.onnx:              {'✅ Present' if model_file.exists() else '❌ Missing'}")
-    print(f"   • genai_config.json:       {'✅ Present (GenAI Mode)' if genai_cfg.exists() else '⚪ Absent (One-Shot Mode)'}")
     print(f"   • tokenizer.json:          {'✅ Present' if tok_json.exists() else '⚪ Absent'}")
     print(f"   • tokenizer_config.json:   {'✅ Present' if tok_cfg.exists() else '⚪ Absent'}")
-    print(f"   • vision_encoder.onnx:     {'✅ Present (Hybrid Multimodal)' if vision_enc.exists() else '⚪ Absent'}")
-
-    if genai_cfg.exists():
-        try:
-            with open(genai_cfg, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            model_info = data.get("model", {})
-            print(f"   🔍 GenAI Type: {model_info.get('type', 'generic')}")
-            print(f"   🔍 Vocab Size: {model_info.get('vocab_size', 'unknown')}")
-        except Exception as e:
-            print(f"   ❌ Corrupted genai_config.json: {e}")
-
-    if tok_cfg.exists():
-        try:
-            with open(tok_cfg, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            has_template = "chat_template" in data
-            print(f"   💬 Jinja2 Chat Template: {'✅ Configured' if has_template else '⚪ Absent'}")
-        except Exception as e:
-            print(f"   ⚠️ Could not read tokenizer_config.json: {e}")
 
     if model_file.exists():
         check_onnx_model(model_file)
-    if vision_enc.exists():
-        check_onnx_model(vision_enc)
 
 
 def main():

@@ -45,6 +45,125 @@ pub struct OpenJevCalibration {
     pub temperature_by_options: HashMap<String, f32>,
 }
 
+/// Temperature scaling loaded from a Liquid d1 `calibration.json` bundle.
+#[derive(Debug, Clone)]
+pub struct D1Calibration {
+    pub default: f32,
+    pub temperatures: HashMap<String, f32>,
+}
+
+impl D1Calibration {
+    pub fn temperature_for(&self, question: &crate::protocol::system_one::SystemOneQuestion) -> f32 {
+        use crate::protocol::system_one::SystemOneQuestion;
+        let bucket = match question {
+            SystemOneQuestion::Noul { .. } => "noul".to_string(),
+            SystemOneQuestion::Score { criteria, .. } => format!("score:{}", criteria.len()),
+            SystemOneQuestion::Choice { criteria, .. } => {
+                let k = criteria.len();
+                if k <= 3 {
+                    "choice:small".to_string()
+                } else if k <= 8 {
+                    "choice:mid".to_string()
+                } else if k <= 26 {
+                    "choice:large".to_string()
+                } else {
+                    "choice:inventory".to_string()
+                }
+            }
+        };
+        self.temperatures
+            .get(&bucket)
+            .copied()
+            .unwrap_or(self.default)
+    }
+}
+
+fn load_d1_calibration(model_dir: &std::path::Path) -> Option<D1Calibration> {
+    let candidates = [
+        model_dir.join("calibration.json"),
+        model_dir.join("source").join("calibration.json"),
+    ];
+    let raw = candidates
+        .iter()
+        .find_map(|path| std::fs::read_to_string(path).ok())?;
+    let cfg: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let default = cfg
+        .get("default")
+        .and_then(|value| value.as_f64())
+        .filter(|value| value.is_finite() && *value > 0.0)? as f32;
+    let temperatures = cfg
+        .get("temperatures")
+        .and_then(|value| value.as_object())
+        .map(|map| {
+            map.iter()
+                .filter_map(|(key, value)| {
+                    let parsed = value.as_f64()?;
+                    (parsed.is_finite() && parsed > 0.0).then_some((key.clone(), parsed as f32))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(D1Calibration {
+        default,
+        temperatures,
+    })
+}
+
+fn read_model_config_json(model_dir: &std::path::Path) -> Option<serde_json::Value> {
+    let candidates = [
+        model_dir.join("config.json"),
+        model_dir.join("source").join("config.json"),
+    ];
+    candidates
+        .iter()
+        .find_map(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+fn detect_d1_lead(model_dir: &std::path::Path) -> String {
+    if let Some(cfg) = read_model_config_json(model_dir) {
+        if let Some(model_type) = cfg.get("model_type").and_then(|v| v.as_str()) {
+            if matches!(model_type, "lfm3" | "lfm3_vl" | "lfm3_omni") {
+                return "<think></think>".to_string();
+            }
+        }
+    }
+    let jinja_candidates = [
+        model_dir.join("chat_template.jinja"),
+        model_dir.join("source").join("chat_template.jinja"),
+    ];
+    if let Some(template) = jinja_candidates
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+    {
+        if template.contains("<think></think>") {
+            return "<think></think>".to_string();
+        }
+    }
+    String::new()
+}
+
+fn looks_like_d1_model(model_dir: &std::path::Path) -> bool {
+    if let Some(cfg) = read_model_config_json(model_dir) {
+        if cfg
+            .get("architectures")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().filter_map(|v| v.as_str()).any(|s| s == "D1Model"))
+        {
+            return true;
+        }
+        if cfg
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|mt| matches!(mt, "lfm3" | "lfm3_vl" | "lfm3_omni"))
+            && load_d1_calibration(model_dir).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn load_openjev_calibration(model_dir: &std::path::Path) -> Option<OpenJevCalibration> {
     let candidates = [
         model_dir.join("rl_agent_config.json"),
@@ -539,6 +658,8 @@ pub struct OneShotSession {
     fallback_pool: Mutex<Option<(String, crate::engine::session_pool::SessionPool)>>,
     pub decision_temperatures: Option<DecisionTemperatures>,
     pub openjev: Option<OpenJevCalibration>,
+    pub d1_calibration: Option<D1Calibration>,
+    pub d1_lead: String,
     pub decision_contract: crate::engine::task::DecisionContract,
 }
 
@@ -1391,8 +1512,36 @@ impl OneShotSession {
                 "Detected calibrated GLiClass System One model contract"
             );
         }
-        let mut openjev = load_openjev_calibration(model_dir);
-        if openjev.is_none() && decision_temperatures.is_none() {
+        let configured_contract = config
+            .decision_contract
+            .unwrap_or(crate::engine::task::DecisionContract::Auto);
+        let d1_calibration = load_d1_calibration(model_dir);
+        let is_d1 = configured_contract == crate::engine::task::DecisionContract::D1
+            || (configured_contract == crate::engine::task::DecisionContract::Auto
+                && decision_temperatures.is_none()
+                && looks_like_d1_model(model_dir));
+        let d1_lead = if is_d1 {
+            detect_d1_lead(model_dir)
+        } else {
+            String::new()
+        };
+        let resolved_decision_contract = if is_d1 {
+            info!(
+                model = %config.name,
+                d1_lead = %d1_lead,
+                has_calibration = d1_calibration.is_some(),
+                "Detected Liquid d1 System One model contract"
+            );
+            crate::engine::task::DecisionContract::D1
+        } else {
+            configured_contract
+        };
+        let mut openjev = if is_d1 {
+            None
+        } else {
+            load_openjev_calibration(model_dir)
+        };
+        if !is_d1 && openjev.is_none() && decision_temperatures.is_none() {
             let has_marker_inputs = inputs_metadata.iter().any(|m| m.name == "marker_pos");
             if has_marker_inputs || config.task == Some(crate::engine::task::ModelTask::Decision) {
                 openjev = Some(OpenJevCalibration {
@@ -1464,9 +1613,9 @@ impl OneShotSession {
             fallback_pool: Mutex::new(None),
             decision_temperatures,
             openjev,
-            decision_contract: config
-                .decision_contract
-                .unwrap_or(crate::engine::task::DecisionContract::Auto),
+            d1_calibration,
+            d1_lead,
+            decision_contract: resolved_decision_contract,
         })
     }
 
@@ -1570,42 +1719,31 @@ impl OneShotSession {
     ) -> Result<HashMap<String, DynValue>, AppError> {
         let mut lock = pool.acquire();
 
-        let run_options = ort::session::RunOptions::new()
-            .map_err(|e| AppError::Inference(format!("Failed to create RunOptions: {}", e)))?;
+        let matching_targets: Vec<&str> = target_outputs
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .filter(|&t| self.outputs_metadata.iter().any(|m| m.name == t))
+            .collect();
 
-        let run_options = if let Some(targets) = target_outputs {
-            let matching_targets: Vec<&str> = targets
-                .iter()
-                .copied()
-                .filter(|&t| self.outputs_metadata.iter().any(|m| m.name == t))
-                .collect();
-
-            if !matching_targets.is_empty() {
-                let mut selector = ort::session::OutputSelector::no_default();
-                for t in matching_targets {
-                    selector = selector.with(t);
-                }
-                run_options.with_outputs(selector)
-            } else {
-                let mut selector = ort::session::OutputSelector::default();
-                for m in &self.outputs_metadata {
-                    if m.name.starts_with("present.") {
-                        selector = selector.without(&m.name);
-                    }
-                }
-                run_options.with_outputs(selector)
+        let run_options_selected = if !matching_targets.is_empty() {
+            let run_options = ort::session::RunOptions::new().map_err(|e| {
+                AppError::Inference(format!("Failed to create RunOptions: {}", e))
+            })?;
+            let mut selector = ort::session::OutputSelector::no_default();
+            for t in matching_targets {
+                selector = selector.with(t);
             }
+            Some(run_options.with_outputs(selector))
         } else {
-            let mut selector = ort::session::OutputSelector::default();
-            for m in &self.outputs_metadata {
-                if m.name.starts_with("present.") {
-                    selector = selector.without(&m.name);
-                }
-            }
-            run_options.with_outputs(selector)
+            None
         };
 
-        let mut outputs = lock.run_with_options(inputs, &run_options).map_err(|e| {
+        let mut outputs = match run_options_selected.as_ref() {
+            Some(opts) => lock.run_with_options(inputs, opts),
+            None => lock.run(inputs),
+        }
+        .map_err(|e| {
             AppError::Inference(format!(
                 "Forward execution failed on model '{}': {}",
                 self.name, e
@@ -1671,7 +1809,6 @@ impl OneShotSession {
         } else {
             self.outputs_metadata
                 .iter()
-                .filter(|m| !m.name.starts_with("present."))
                 .map(|m| m.name.clone())
                 .collect()
         };
@@ -1884,35 +2021,6 @@ impl OneShotSession {
                 let val = Tensor::from_array(([batch_size], qtypes.into_boxed_slice()))
                     .map_err(|e| AppError::Inference(e.to_string()))?;
                 input_map.insert("qtype".to_string(), val.into_dyn());
-            } else if meta.name.starts_with("past_key_values.")
-                && !input_map.contains_key(&meta.name)
-            {
-                let num_heads = if meta.shape.len() > 1 && meta.shape[1] > 0 {
-                    meta.shape[1] as usize
-                } else {
-                    8
-                };
-                let head_dim = if meta.shape.len() > 3 && meta.shape[3] > 0 {
-                    meta.shape[3] as usize
-                } else {
-                    128
-                };
-                let dt = meta.datatype.to_uppercase();
-                if dt.contains("FLOAT16") || dt.contains("FP16") || dt.contains("HALF") {
-                    let empty_kv = Tensor::from_array((
-                        [batch_size, num_heads, 0usize, head_dim],
-                        Box::new([]) as Box<[f16]>,
-                    ))
-                    .map_err(|e| AppError::Inference(e.to_string()))?;
-                    input_map.insert(meta.name.clone(), empty_kv.into_dyn());
-                } else {
-                    let empty_kv = Tensor::from_array((
-                        [batch_size, num_heads, 0usize, head_dim],
-                        Box::new([]) as Box<[f32]>,
-                    ))
-                    .map_err(|e| AppError::Inference(e.to_string()))?;
-                    input_map.insert(meta.name.clone(), empty_kv.into_dyn());
-                }
             }
         }
 
@@ -2073,12 +2181,7 @@ impl OneShotSession {
             let output_val = raw_outputs
                 .get("sentence_embedding")
                 .or_else(|| raw_outputs.get("last_hidden_state"))
-                .or_else(|| {
-                    raw_outputs
-                        .iter()
-                        .find(|(k, _)| !k.starts_with("present."))
-                        .map(|(_, v)| v)
-                })
+                .or_else(|| raw_outputs.values().next())
                 .ok_or_else(|| {
                     AppError::Inference("Model produced no output tensors".to_string())
                 })?;
@@ -2400,12 +2503,7 @@ impl OneShotSession {
             let raw_outputs = self.infer_raw_on_pool(pool, input_map, Some(&["logits"]))?;
             let output_val = raw_outputs
                 .get("logits")
-                .or_else(|| {
-                    raw_outputs
-                        .iter()
-                        .find(|(k, _)| !k.starts_with("present."))
-                        .map(|(_, v)| v)
-                })
+                .or_else(|| raw_outputs.values().next())
                 .ok_or_else(|| {
                     AppError::Inference("Model produced no output tensors".to_string())
                 })?;
@@ -2667,9 +2765,8 @@ impl OneShotSession {
             AppError::Tokenizer(format!("Model '{}' has no tokenizer for d1", self.name))
         })?;
         let bos = tokenizer
-            .get_vocab(true)
-            .contains_key("<|startoftext|>")
-            .then_some("<|startoftext|>")
+            .token_to_id("<|startoftext|>")
+            .map(|_| "<|startoftext|>")
             .unwrap_or("");
         let output_name = self
             .outputs_metadata
@@ -2682,7 +2779,7 @@ impl OneShotSession {
 
         for (id, question) in questions {
             let aliases = s1::d1_aliases(question);
-            let prompt = s1::d1_prompt(state, question, &aliases, bos);
+            let prompt = s1::d1_prompt_with_lead(state, question, &aliases, bos, &self.d1_lead);
             let encoding = tokenizer
                 .encode(prompt, false)
                 .map_err(|error| AppError::Tokenizer(format!("d1 tokenization failed: {error}")))?;
@@ -2690,56 +2787,89 @@ impl OneShotSession {
             if ids.is_empty() {
                 return Err(AppError::Unprocessable(format!("questions.{id} produced an empty d1 prompt")));
             }
-            total_tokens += ids.len();
-            let input_ids = if self
-                .inputs_metadata
-                .iter()
-                .find(|input| input.name == "input_ids")
-                .map(|input| input.datatype.to_ascii_uppercase().contains("INT32"))
-                .unwrap_or(false)
-            {
-                Tensor::from_array(([1usize, ids.len()], ids.iter().map(|id| *id as i32).collect::<Vec<_>>().into_boxed_slice()))
-                    .map_err(|e| AppError::Inference(e.to_string()))?
-                    .into_dyn()
-            } else {
-                Tensor::from_array(([1usize, ids.len()], ids.into_boxed_slice()))
-                    .map_err(|e| AppError::Inference(e.to_string()))?
-                    .into_dyn()
+            let seq_len = ids.len();
+            total_tokens += seq_len;
+
+            let build_1d_int_tensor = |name: &str, data: Vec<i64>| -> Result<DynValue, AppError> {
+                let is_i32 = self
+                    .inputs_metadata
+                    .iter()
+                    .find(|input| input.name == name)
+                    .map(|input| input.datatype.to_ascii_uppercase().contains("INT32"))
+                    .unwrap_or(false);
+                if is_i32 {
+                    Tensor::from_array((
+                        [1usize, seq_len],
+                        data.into_iter().map(|v| v as i32).collect::<Vec<_>>().into_boxed_slice(),
+                    ))
+                    .map_err(|e| AppError::Inference(e.to_string()))
+                    .map(|t| t.into_dyn())
+                } else {
+                    Tensor::from_array(([1usize, seq_len], data.into_boxed_slice()))
+                        .map_err(|e| AppError::Inference(e.to_string()))
+                        .map(|t| t.into_dyn())
+                }
             };
+
             let mut inputs = HashMap::new();
-            inputs.insert("input_ids".to_string(), input_ids);
-            let outputs = self.infer_raw_with_targets(inputs, Some(&[output_name]))?;
+            inputs.insert("input_ids".to_string(), build_1d_int_tensor("input_ids", ids)?);
+            if self.inputs_metadata.iter().any(|input| input.name == "attention_mask") {
+                inputs.insert(
+                    "attention_mask".to_string(),
+                    build_1d_int_tensor("attention_mask", vec![1i64; seq_len])?,
+                );
+            }
+
+            let run_pool = if let Some(profile) = self.trt_profile.as_ref() {
+                match provider_chain::plan_shape_route(1, seq_len.max(1), profile) {
+                    provider_chain::ShapeRoute::TensorRt { .. } => self.pool.clone(),
+                    provider_chain::ShapeRoute::Fallback {
+                        reason,
+                        actual_batch,
+                        actual_seq,
+                    } => {
+                        let (fb_name, fb_pool) = self.ensure_fallback_pool()?;
+                        warn!(
+                            model = %self.name,
+                            target_backend = %fb_name,
+                            actual_batch,
+                            actual_seq,
+                            profile = %profile.range_label(),
+                            "d1 request fell back to {fb_name} ({reason})"
+                        );
+                        fb_pool
+                    }
+                }
+            } else {
+                self.pool.clone()
+            };
+
+            let outputs = self.infer_raw_on_pool(&run_pool, inputs, Some(&[output_name]))?;
             let output = outputs
                 .get(output_name)
                 .or_else(|| outputs.values().next())
                 .ok_or_else(|| AppError::Inference("d1 produced no logits".to_string()))?;
-            let (shape, logits): (Vec<i64>, Vec<f32>) =
-                if let Ok((shape, values)) = output.try_extract_tensor::<f32>() {
-                    (shape.to_vec(), values.to_vec())
-                } else if let Ok((shape, values)) = output.try_extract_tensor::<f16>() {
-                    (shape.to_vec(), values.iter().map(|value| value.to_f32()).collect())
-                } else {
-                    return Err(AppError::Inference("d1 logits must be FP32 or FP16".to_string()));
-                };
-            if shape.len() != 2 || shape[0] != 1 {
-                return Err(AppError::Inference(format!("Unexpected d1 logits shape: {shape:?}")));
-            }
-            let vocab = shape[1] as usize;
             let token_ids = |texts: &[String]| -> Result<Vec<u32>, AppError> {
+                let mut seen = std::collections::HashSet::new();
                 texts.iter().try_fold(Vec::new(), |mut out, text| {
                     let encoded = tokenizer
                         .encode(text.as_str(), false)
                         .map_err(|error| AppError::Tokenizer(format!("d1 readout tokenization failed: {error}")))?;
                     if encoded.get_ids().len() == 1 {
-                        out.push(encoded.get_ids()[0]);
+                        let tid = encoded.get_ids()[0];
+                        if seen.insert(tid) {
+                            out.push(tid);
+                        }
                     }
                     Ok(out)
                 })
             };
+            // `answer_question_openjev` reads `probabilities[1]` as `P(true)` for Noul,
+            // so place negative forms at index 0 and positive forms at index 1.
             let groups: Vec<Vec<u32>> = match question {
                 s1::SystemOneQuestion::Noul { .. } => vec![
-                    token_ids(&["yes".into(), "Yes".into(), "YES".into()])?,
                     token_ids(&["no".into(), "No".into(), "NO".into()])?,
+                    token_ids(&["yes".into(), "Yes".into(), "YES".into()])?,
                 ],
                 s1::SystemOneQuestion::Score { criteria, .. } => (0..criteria.len())
                     .map(|index| token_ids(&[index.to_string()]))
@@ -2754,19 +2884,57 @@ impl OneShotSession {
                     "d1 tokenizer has no single-token readout for question '{id}'"
                 )));
             }
-            let scores: Vec<f32> = groups
-                .iter()
-                .map(|group| {
-                    group
-                        .iter()
-                        .filter_map(|token| logits.get(*token as usize).copied())
-                        .fold(f32::NEG_INFINITY, f32::max)
-                })
-                .collect();
-            if scores.len() == 0 || scores.iter().any(|score| !score.is_finite()) || logits.len() < vocab {
+            let slice_bounds = |shape: &[i64], buf_len: usize| -> Result<(usize, usize), AppError> {
+                match shape {
+                    [1, v] if *v > 0 && (*v as usize) <= buf_len => Ok((0, *v as usize)),
+                    [1, s, v] if *s > 0 && *v > 0 => {
+                        let v_usize = *v as usize;
+                        let start = (*s as usize - 1) * v_usize;
+                        let end = start + v_usize;
+                        if end > buf_len {
+                            return Err(AppError::Inference(format!("Truncated d1 logits buffer for '{id}'")));
+                        }
+                        Ok((start, end))
+                    }
+                    _ => Err(AppError::Inference(format!("Unexpected d1 logits shape: {shape:?}"))),
+                }
+            };
+            let scores: Vec<f32> = if let Ok((shape, values)) = output.try_extract_tensor::<f32>() {
+                let (start, end) = slice_bounds(&shape, values.len())?;
+                let logits = &values[start..end];
+                groups
+                    .iter()
+                    .map(|group| {
+                        group
+                            .iter()
+                            .filter_map(|token| logits.get(*token as usize).copied())
+                            .fold(f32::NEG_INFINITY, f32::max)
+                    })
+                    .collect()
+            } else if let Ok((shape, values)) = output.try_extract_tensor::<f16>() {
+                let (start, end) = slice_bounds(&shape, values.len())?;
+                let logits = &values[start..end];
+                groups
+                    .iter()
+                    .map(|group| {
+                        group
+                            .iter()
+                            .filter_map(|token| logits.get(*token as usize).map(|v| v.to_f32()))
+                            .fold(f32::NEG_INFINITY, f32::max)
+                    })
+                    .collect()
+            } else {
+                return Err(AppError::Inference("d1 logits must be FP32 or FP16".to_string()));
+            };
+            if scores.is_empty() || scores.iter().any(|score| !score.is_finite()) {
                 return Err(AppError::Inference(format!("Invalid d1 readout logits for '{id}'")));
             }
-            let probabilities = s1::calibrated_probabilities(&scores, 1.0);
+            let temperature = self
+                .d1_calibration
+                .as_ref()
+                .map(|cal| cal.temperature_for(question))
+                .unwrap_or(1.0);
+            let probabilities = s1::calibrated_probabilities(&scores, temperature);
             let option_ids = match question {
                 s1::SystemOneQuestion::Noul { .. } => vec!["false".into(), "true".into()],
                 s1::SystemOneQuestion::Score { criteria, .. } =>
@@ -3208,7 +3376,7 @@ fn load_vocab_json(path: &std::path::Path) -> Option<HashMap<u32, String>> {
     None
 }
 
-/// Single-pass ONNX session. Autoregressive graphs are refused in [`ModelEngine::load`].
+/// Single-pass non-autoregressive ONNX session.
 pub struct ModelEngine {
     session: std::sync::Arc<OneShotSession>,
 }
@@ -3223,39 +3391,35 @@ impl ModelEngine {
         validate_model_file(&resolved_model_path, &config.name)?;
         let inspection = inspect_or_fallback(&resolved_model_path, config);
 
-        let probe = crate::engine::header_prober::probe_model_bundle(
-            &resolved_model_path,
-            Some(&inspection),
-            config.engine_kind,
-        );
-        info!(
-            model = %config.name,
-            engine_kind = %probe.kind,
-            reason = %probe.detection_reason,
-            "Classified model engine"
-        );
-
-        match probe.kind {
-            crate::config::EngineKind::OneShot => {
-                let oneshot = OneShotSession::load_with_inspection(
-                    config,
-                    resolved_model_path,
-                    inferred_tokenizer_path,
-                    inspection,
-                )?;
-                Ok(ModelEngine {
-                    session: std::sync::Arc::new(oneshot),
-                })
-            }
-            crate::config::EngineKind::Autoregressive => Err(AppError::InvalidInput(format!(
-                "Model '{}' is autoregressive ({}) and JetOrt only runs single-pass ONNX models. Refusing to load.",
-                config.name, probe.detection_reason
-            ))),
+        if crate::engine::onnx_introspect::has_paired_kv_cache(&inspection) {
+            return Err(AppError::InvalidInput(format!(
+                "Model '{}' contains paired KV-cache tensors (past_key_values / present); JetOrt only supports non-autoregressive ONNX models.",
+                config.name
+            )));
         }
+
+        let oneshot = OneShotSession::load_with_inspection(
+            config,
+            resolved_model_path,
+            inferred_tokenizer_path,
+            inspection,
+        )?;
+        Ok(ModelEngine {
+            session: std::sync::Arc::new(oneshot),
+        })
     }
 
     pub fn name(&self) -> &str {
         &self.session.name
+    }
+
+    pub fn public_name(&self) -> &str {
+        self.session
+            .aliases
+            .iter()
+            .find(|alias| !alias.trim().is_empty())
+            .map(|alias| alias.as_str())
+            .unwrap_or(&self.session.name)
     }
 
     pub fn aliases(&self) -> &[String] {

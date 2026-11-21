@@ -261,14 +261,23 @@ pub fn canonical_provider_name(name: &str) -> String {
 pub const TRT_PAD_BUCKETS: [usize; 4] = [128, 256, 512, 1024];
 
 /// Hard cap when synthesizing a new TensorRT profile max sequence.
-/// On Jetson UMA architectures, multi-layer transformers (like Qwen3 28L) require
-/// quadratic tactic workspace; capping default auto-profile sequence to 512 prevents NvMap ENOMEM.
+/// On tight unified-memory SoCs (<24 GB), multi-layer transformers require
+/// quadratic tactic workspace; capping default auto-profile sequence to 512 prevents allocation failures.
 /// Longer inputs seamlessly fall back to CUDA/CPU at runtime.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub const TRT_PROFILE_SEQ_CAP: usize = 512;
+pub fn trt_profile_seq_cap_for(is_uma: bool, system_total_mb: f64) -> usize {
+    if is_uma && system_total_mb > 0.0 && system_total_mb < 24_000.0 {
+        512
+    } else {
+        2048
+    }
+}
 
-#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-pub const TRT_PROFILE_SEQ_CAP: usize = 2048;
+pub fn trt_profile_seq_cap() -> usize {
+    trt_profile_seq_cap_for(
+        crate::engine::memory::is_tegra_unified_memory(),
+        crate::engine::memory::get_memory_snapshot().system_total_mb,
+    )
+}
 
 
 /// Active TensorRT optimization-profile bounds for one loaded engine.
@@ -408,16 +417,16 @@ pub fn trt_profile_bounds_from_signature(signature: &str) -> Option<TrtProfileBo
 }
 
 /// Profile max sequence used when *compiling* a new engine.
-/// Explicit `pad_seq_len` wins when set; otherwise min(model context, [`TRT_PROFILE_SEQ_CAP`]).
-/// Never silently stick at 512 when the model advertises a larger context, and never build
-/// a 131072-seq profile on Jetson.
+/// Explicit `pad_seq_len` wins when set; otherwise min(model context, [`trt_profile_seq_cap()`]).
+/// Never silently stick at 512 when the model advertises a larger context, and avoid
+/// huge profiles on tight unified-memory devices.
 pub fn trt_compile_max_seq(n_ctx: Option<usize>, pad_seq_len: Option<usize>) -> usize {
     let from_pad = pad_seq_len.filter(|v| *v > 0);
     if let Some(pad) = from_pad {
         return pad.clamp(64, 4096);
     }
     let from_ctx = n_ctx.filter(|v| *v > 0).unwrap_or(512);
-    from_ctx.clamp(64, TRT_PROFILE_SEQ_CAP)
+    from_ctx.clamp(64, trt_profile_seq_cap())
 }
 
 /// Smallest pad bucket that can hold `seq_len` and still fits inside the loaded profile.
@@ -730,15 +739,15 @@ mod tests {
         .expect("signature");
         assert_eq!(from_sig, bounds);
 
-        assert_eq!(trt_compile_max_seq(Some(8192), None), TRT_PROFILE_SEQ_CAP);
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        assert_eq!(trt_compile_max_seq(Some(1024), None), 1024);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        assert_eq!(trt_compile_max_seq(Some(1024), None), TRT_PROFILE_SEQ_CAP);
+        let cap = trt_profile_seq_cap();
+        assert_eq!(trt_compile_max_seq(Some(8192), None), cap);
+        assert_eq!(trt_compile_max_seq(Some(1024), None), 1024usize.min(cap));
         assert_eq!(trt_compile_max_seq(Some(256), None), 256);
         assert_eq!(trt_compile_max_seq(None, Some(512)), 512);
-        // Large model context must cap at TRT_PROFILE_SEQ_CAP, not silent 512 and not raw 131072.
-        assert_eq!(trt_compile_max_seq(Some(131072), None), TRT_PROFILE_SEQ_CAP);
+        assert_eq!(trt_compile_max_seq(Some(131072), None), cap);
         assert_eq!(trt_compile_max_seq(Some(131072), Some(768)), 768);
+        assert_eq!(trt_profile_seq_cap_for(true, 16_000.0), 512);
+        assert_eq!(trt_profile_seq_cap_for(true, 64_000.0), 2048);
+        assert_eq!(trt_profile_seq_cap_for(false, 16_000.0), 2048);
     }
 }

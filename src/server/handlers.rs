@@ -53,7 +53,12 @@ pub async fn list_openai_models(State(registry): State<ModelRegistry>) -> Json<M
                     model_card(session, &status.state.to_string(), status.active_requests)
                 })
                 .unwrap_or_else(|| ModelCard {
-                    id: status.name.clone(),
+                    id: status
+                        .alias
+                        .as_deref()
+                        .filter(|alias| !alias.trim().is_empty())
+                        .unwrap_or(&status.name)
+                        .to_string(),
                     object: "model".to_string(),
                     created: 0,
                     owned_by: "jetort".to_string(),
@@ -73,28 +78,10 @@ pub async fn list_openai_models(State(registry): State<ModelRegistry>) -> Json<M
                 })
         })
         .collect();
-    let models = sessions
-        .into_iter()
-        .filter(|session| session.supports_system_one())
-        .flat_map(|session| {
-            let release_date = unix_date(session.created_at());
-            let names: Vec<String> = std::iter::once(session.name().to_string())
-                .chain(session.aliases().first().cloned())
-                .collect();
-            names
-                .into_iter()
-                .map(move |name| crate::protocol::system_one::TypeSafeModelCard {
-                    name,
-                    description: "Local System One compatible decision model".to_string(),
-                    release_date: release_date.clone(),
-                })
-        })
-        .collect();
 
     Json(ModelListResponse {
         object: "list".to_string(),
         data,
-        models,
     })
 }
 
@@ -112,7 +99,7 @@ fn model_card(
     active_requests: usize,
 ) -> ModelCard {
     ModelCard {
-        id: session.name().to_string(),
+        id: session.public_name().to_string(),
         object: "model".to_string(),
         created: session.created_at(),
         owned_by: "jetort".to_string(),
@@ -140,22 +127,6 @@ fn model_card(
     }
 }
 
-fn unix_date(timestamp: u64) -> String {
-    let days = (timestamp / 86_400) as i64;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_part = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_part + 2) / 5 + 1;
-    let month = month_part + if month_part < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
 pub async fn system_one(State(registry): State<ModelRegistry>, request: Request) -> Response {
     let started = Instant::now();
     let request_id = format!(
@@ -179,7 +150,7 @@ pub async fn system_one(State(registry): State<ModelRegistry>, request: Request)
         let queue_started = Instant::now();
         let _permit = session.acquire_permit().await?;
         let queue_ms = queue_started.elapsed().as_secs_f64() * 1000.0;
-        let model = session.name().to_string();
+        let model = session.public_name().to_string();
         let backend = session.active_provider().to_string();
         let (answers, input_tokens) = if session.uses_d1_contract() {
             let task = tokio::task::spawn_blocking(move || {
@@ -248,7 +219,7 @@ pub async fn model_metadata(
 ) -> Result<Json<ModelMetadataResponse>, AppError> {
     let session = registry.acquire_model(&model_name).await?;
     Ok(Json(ModelMetadataResponse {
-        name: session.name().to_string(),
+        name: session.public_name().to_string(),
         platform: session.active_provider().to_string(),
         active_provider: session.active_provider().to_string(),
         inputs: session.inputs_metadata().to_vec(),

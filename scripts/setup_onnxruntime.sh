@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install and verify ONNX Runtime shared libraries. Does not install GenAI or deploy JetOrt.
+# Install and verify ONNX Runtime shared libraries.
 
 set -euo pipefail
 
@@ -118,7 +118,7 @@ TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/jetort-ort.XXXXXX")
 trap 'rm -rf "$TEMP_DIR"' EXIT
 
 if [ -z "$WHEEL" ]; then
-    if [ "$(uname -m)" = "aarch64" ]; then
+    if [ "$(uname -m)" = "aarch64" ] && [ -e /etc/nv_tegra_release ]; then
         WHEEL=$(python3 - <<'PY'
 import json
 import urllib.request

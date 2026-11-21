@@ -3,16 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Classification of a model graph. Autoregressive models are refused at load.
-/// Set `engine_kind` only when automatic detection cannot decide.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EngineKind {
-    #[serde(rename = "oneshot", alias = "one_shot", alias = "one-shot")]
-    OneShot,
-    #[serde(rename = "autoregressive")]
-    Autoregressive,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
@@ -186,37 +176,9 @@ pub struct ModelConfig {
     )]
     pub session_pool_size: usize,
 
-    /// llama.cpp-style default sampling temperature for this model. Applied when a request
-    /// doesn't specify its own `temperature`. Some models (e.g. reasoning/tool-calling
-    /// fine-tunes) produce malformed output unless run at a specific temperature, so this
-    /// lets an operator pin per-model defaults the same way llama.cpp's `models.ini` does.
-    #[serde(default, alias = "temp")]
-    pub temperature: Option<f32>,
-
-    /// llama.cpp-style default nucleus sampling (top-p) for this model.
-    #[serde(default, alias = "top-p")]
-    pub top_p: Option<f32>,
-
-    /// llama.cpp-style default top-k sampling for this model.
-    #[serde(default, alias = "top-k")]
-    pub top_k: Option<i32>,
-
-    /// llama.cpp-style default repetition penalty for this model.
-    #[serde(
-        default,
-        alias = "repeat-penalty",
-        alias = "repeat_penalty",
-        alias = "repetition-penalty"
-    )]
-    pub repetition_penalty: Option<f32>,
-
     /// Base configuration directory (populated at load time for relative path resolution)
     #[serde(skip)]
     pub config_dir: Option<PathBuf>,
-
-    /// Used only when graph and framework detection disagree. Not a third engine.
-    #[serde(default)]
-    pub engine_kind: Option<EngineKind>,
 }
 
 pub const CONCURRENCY_CAP: usize = 32;
@@ -225,12 +187,22 @@ fn default_session_pool_size() -> usize {
     1
 }
 
-/// Jetson 1, discrete NVIDIA GPU 2, CPU 1. Never above [`CONCURRENCY_CAP`].
+/// Adaptive concurrency default: 1 on tight unified-memory devices (<24 GB) or CPU-only,
+/// 2 when CUDA/TensorRT is compiled with ample memory. Never above [`CONCURRENCY_CAP`].
 pub fn default_concurrency_limit() -> usize {
-    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        1
-    } else if cfg!(feature = "cuda") || cfg!(feature = "tensorrt") {
-        2
+    if crate::engine::memory::is_tegra_unified_memory() {
+        let total_mb = crate::engine::memory::get_memory_snapshot().system_total_mb;
+        if total_mb > 0.0 && total_mb < 24_000.0 {
+            return 1;
+        }
+    }
+    if cfg!(feature = "cuda") || cfg!(feature = "tensorrt") {
+        let total_mb = crate::engine::memory::get_memory_snapshot().system_total_mb;
+        if total_mb > 0.0 && total_mb < 12_000.0 {
+            1
+        } else {
+            2
+        }
     } else {
         1
     }

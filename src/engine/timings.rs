@@ -1,4 +1,4 @@
-//! llama.cpp-style inference timing lines.
+//! Inference timing log formatter.
 //!
 //! One reporter for every successful inference path. The message text itself is
 //! the printable block (not only structured fields), so it always shows at INFO
@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 
-/// Successful one-shot / embedding-style timing.
+/// Successful single-pass inference timing.
 #[derive(Debug, Clone)]
 pub struct OneShotTimings {
     pub task: String,
@@ -16,20 +16,6 @@ pub struct OneShotTimings {
     pub items: usize,
     pub input_tokens: usize,
     pub eval_ms: f64,
-    pub queue_ms: f64,
-}
-
-/// Chat / generation timing (streaming prints once when the stream ends).
-#[derive(Debug, Clone)]
-pub struct ChatTimings {
-    pub task: String,
-    pub model: String,
-    pub backend: String,
-    pub prompt_tokens: usize,
-    pub generated_tokens: usize,
-    pub prompt_ms: f64,
-    pub generation_ms: f64,
-    pub total_ms: f64,
     pub queue_ms: f64,
 }
 
@@ -58,33 +44,6 @@ pub fn format_one_shot(t: &OneShotTimings) -> String {
     )
 }
 
-pub fn format_chat(t: &ChatTimings) -> String {
-    let prompt_tps = if t.prompt_ms > 0.0 {
-        t.prompt_tokens as f64 / (t.prompt_ms / 1000.0)
-    } else {
-        0.0
-    };
-    let gen_tps = if t.generation_ms > 0.0 && t.generated_tokens > 0 {
-        t.generated_tokens as f64 / (t.generation_ms / 1000.0)
-    } else {
-        0.0
-    };
-    format!(
-        "print_timings: task={} model={} backend={} prompt_n={} prompt_ms={:.2} prompt_tok_s={:.2} gen_n={} gen_ms={:.2} gen_tok_s={:.2} total_ms={:.2} queue_ms={:.2}",
-        t.task,
-        t.model,
-        t.backend,
-        t.prompt_tokens,
-        t.prompt_ms,
-        prompt_tps,
-        t.generated_tokens,
-        t.generation_ms,
-        gen_tps,
-        t.total_ms,
-        t.queue_ms
-    )
-}
-
 pub fn format_transcription(t: &TranscriptionTimings) -> String {
     let rtf = if t.audio_seconds > 0.0 {
         (t.eval_ms / 1000.0) / t.audio_seconds
@@ -107,11 +66,6 @@ pub fn format_transcription(t: &TranscriptionTimings) -> String {
 
 pub fn log_one_shot(t: &OneShotTimings) {
     let line = format_one_shot(t);
-    tracing::info!("{line}");
-}
-
-pub fn log_chat(t: &ChatTimings) {
-    let line = format_chat(t);
     tracing::info!("{line}");
 }
 
@@ -174,28 +128,6 @@ mod tests {
         assert!(line.contains("eval_ms=42.50"));
         assert!(line.contains("tokens_per_second="));
         assert!(line.contains("queue_ms=1.20"));
-    }
-
-    #[test]
-    fn timing_line_chat_shape() {
-        let line = format_chat(&ChatTimings {
-            task: "chat_completion".into(),
-            model: "MiniCPM5-2B".into(),
-            backend: "CUDA".into(),
-            prompt_tokens: 128,
-            generated_tokens: 64,
-            prompt_ms: 80.0,
-            generation_ms: 200.0,
-            total_ms: 280.0,
-            queue_ms: 0.5,
-        });
-        assert!(line.starts_with("print_timings:"));
-        assert!(line.contains("prompt_n=128"));
-        assert!(line.contains("gen_n=64"));
-        assert!(line.contains("prompt_tok_s="));
-        assert!(line.contains("gen_tok_s="));
-        assert!(line.contains("total_ms=280.00"));
-        assert!(line.contains("backend=CUDA"));
     }
 
     #[test]

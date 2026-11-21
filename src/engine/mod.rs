@@ -1,5 +1,4 @@
 pub mod audio;
-pub mod header_prober;
 pub mod hf;
 pub mod memory;
 pub mod onnx_introspect;
@@ -12,7 +11,6 @@ pub mod task;
 pub mod timings;
 
 pub use audio::*;
-pub use header_prober::*;
 pub use hf::*;
 pub use memory::*;
 pub use onnx_introspect::*;

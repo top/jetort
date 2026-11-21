@@ -785,6 +785,20 @@ pub fn inspect_onnx_model(
     })
 }
 
+/// Returns true if the ONNX graph exposes paired KV-cache tensors (`past_key_values` / `present`),
+/// which indicates an autoregressive token-by-token decoder loop that JetOrt does not support.
+pub fn has_paired_kv_cache(inspection: &OnnxModelInspection) -> bool {
+    let has_past = inspection.inputs.iter().any(|input| {
+        let name = input.name.to_ascii_lowercase();
+        name.starts_with("past_key_values") || name.starts_with("past_key.")
+    });
+    let has_present = inspection.outputs.iter().any(|output| {
+        let name = output.name.to_ascii_lowercase();
+        name.starts_with("present")
+    });
+    has_past && has_present
+}
+
 /// Streams and seeks an ONNX file on disk to extract input tensor metadata.
 pub fn introspect_onnx_inputs(path: &Path) -> std::io::Result<Vec<OnnxInputTensorInfo>> {
     let dummy_config = crate::config::ModelConfig {
@@ -815,11 +829,6 @@ pub fn introspect_onnx_inputs(path: &Path) -> std::io::Result<Vec<OnnxInputTenso
         config_dir: None,
         n_ctx: None,
         n_batch: 512,
-        temperature: None,
-        top_p: None,
-        top_k: None,
-        repetition_penalty: None,
-        engine_kind: None,
     };
     let inspection = inspect_onnx_model(path, &dummy_config)?;
     Ok(inspection.inputs)

@@ -21,9 +21,9 @@
 
 ## Overview
 
-Modern AI deployments typically pair a generative Large Language Model (LLM) with auxiliary perception models for embeddings, cross-encoder reranking, speech recognition (ASR), and computer vision.
+Modern AI deployments typically pair a generative Large Language Model (LLM) with auxiliary perception models for embeddings, cross-encoder reranking, speech recognition (ASR), and decision classification.
 
-JetOrt runs single-pass ONNX models: embeddings, rerank, CTC ASR, classifiers, vision encoders, and raw tensors. Autoregressive graphs (paired KV cache, or a genai config that describes a decoder loop) are detected and refused at load. A `genai_config.json` file by itself does not make a model autoregressive. Chat stays on a decoder runtime outside this process. Auxiliary models are otherwise stuck in Python stacks (PyTorch, Transformers, FastAPI), which introduces severe overhead:
+JetOrt is dedicated to non-autoregressive, single-pass ONNX models: embeddings, rerank, CTC ASR, calibrated decision models, classifiers, and vision encoders. Graphs containing paired KV-cache tensors (`past_key_values` / `present`) are refused at load. Auxiliary models are otherwise stuck in Python stacks (PyTorch, Transformers, FastAPI), which introduces severe overhead:
 * **Hundreds of megabytes to gigabytes of VRAM/RAM overhead** just for Python runtime and PyTorch dependencies.
 * **Global Interpreter Lock (GIL) contention** bottlenecking concurrent I/O.
 * **Complex runtime environments** (CUDA wheels, Python virtualenvs, C ABI incompatibilities).
@@ -62,8 +62,8 @@ JetOrt runs single-pass ONNX models: embeddings, rerank, CTC ASR, classifiers, v
                                           v
 +-----------------------------------------------------------------------------------+
 |                             Hardware Execution Tier                               |
-|  Single-pass ONNX Runtime. Autoregressive graphs are refused at load.           |
-|  Provider chain depends on the build target (see scripts/build.sh)               |
+|  Single-pass ONNX Runtime (non-autoregressive models only).                       |
+|  Provider chain auto-selected by platform (TensorRT -> CUDA -> CPU, CoreML -> CPU)|
 +-----------------------------------------------------------------------------------+
 ```
 
@@ -71,16 +71,12 @@ JetOrt runs single-pass ONNX models: embeddings, rerank, CTC ASR, classifiers, v
 
 ## Key Features
 
-* **High-Fidelity OpenAI API Parity**:
-  - `/v1/models`: OpenAI-compatible enumeration plus llama.cpp-style runtime `meta`; calibrated decision models are also listed in TypeSafe's `models` shape.
+* **High-Fidelity OpenAI & Ecosystem API Parity**:
+  - `/v1/models`: OpenAI-compatible enumeration plus runtime `meta`; calibrated decision models are also listed in TypeSafe's `models` shape.
   - `/v1/embeddings`: Full usage token metrics (`prompt_tokens`, `total_tokens`), Matryoshka dimensionality reduction (`dimensions`), and L2 normalization.
   - `/v1/audio/transcriptions`: Supports standard `multipart/form-data` and `application/json`, output formats (`json`, `verbose_json`, `text`), and token usage reporting.
-* **llama.cpp-Style Performance Telemetry**:
-  - Detailed model architecture and weight loading logs (`llama_load_model: ...`).
-  - Precise per-request latency & throughput metrics:
-    - `prompt eval time = ... ms / ... tokens (... tokens per second)`
-    - `eval time = ... ms / ... tokens (... tokens per second)`
-    - `total time = ... ms / ... tokens (... tokens per second)`
+* **Compact Performance Telemetry**:
+  - Single-line `print_timings:` logs per request with task, model, backend, batch items, input/output tokens, `eval_ms`, `tokens_per_second` (or `realtime_factor`), and `queue_ms`.
 * **Drop-in Cohere / BGE Reranker Support**:
   - `/v1/rerank` and `/rerank`: High-throughput cross-encoder scoring compatible with Cohere SDK and LiteLLM gateways.
 * **TypeSafe System One API Compatibility**:
@@ -91,7 +87,7 @@ JetOrt runs single-pass ONNX models: embeddings, rerank, CTC ASR, classifiers, v
 * **Universal Model-Agnostic Tokenizer & Vocab Auto-Discovery**:
   - Automatically locates and parses `tokenizer.json`, `vocab.json`, `vocab.txt`, `tokens.txt`, and `dict.txt` from local Hugging Face cache snapshots.
 * **Per-target execution providers**:
-  - `scripts/build.sh --target` selects the chain compiled into the binary: Jetson and Linux NVIDIA `TensorRT → CUDA → CPU`, macOS `CoreML → CPU`, Windows NVIDIA `TensorRT → CUDA → CPU`, Windows (including AMD) `DirectML → CPU`, Linux AMD and CPU `CPU`. The provider name in logs and `/v1/models` is the backend that actually loaded.
+  - `cargo build --release` compiles all pure-Rust EP wrappers (`cuda`, `tensorrt`, `coreml`, `directml`) with dynamic ONNX Runtime loading (`load-dynamic`). At runtime, `auto` tries Jetson and Linux NVIDIA `TensorRT → CUDA → CPU`, macOS `CoreML → CPU`, Windows NVIDIA `TensorRT → CUDA → CPU`, or CPU-only via `--no-default-features`. The provider name in logs and `/v1/models` is the backend that actually loaded.
 * **Persistent TensorRT Engine Cache**:
   - At startup, missing TensorRT engines are compiled one model at a time in isolated processes and serialized to `.cache/<model>`. Successful builds are reused across restarts.
   - If a build fails, that model immediately uses the next configured provider for the current process; requests never trigger another TensorRT build.
@@ -113,15 +109,18 @@ Download the latest release binary for your platform from [GitHub Releases](http
 
 #### Option B: Build from this checkout
 ```bash
-./scripts/build.sh --target cpu
+cargo build --release
 ./target/release/jetort --config config.yaml
 ```
-On a Jetson:
+For a CPU-only binary (without GPU EP wrappers):
+```bash
+cargo build --release --no-default-features
+```
+On a Jetson (builds and installs the user systemd service):
 ```bash
 ./scripts/jetson.sh
 ```
-`jetson.sh` only fills Jetson parameters and calls `build.sh`, then installs the user service and starts it. Other targets: `./scripts/build.sh --target linux-nvidia|macos|windows-nvidia|windows-other|linux-amd|cpu`. With no `--target` on a terminal, the script asks; without a terminal it exits. Default Cargo features are CPU-only.
-The compiled binary will be located at `target/release/jetort`.
+The compiled binary will be located at `target/release/jetort`. Because ONNX Runtime is loaded dynamically at runtime (`load-dynamic`), building does not require CUDA toolkits, TensorRT headers, or CMake at compile time.
 
 ---
 
@@ -193,15 +192,7 @@ INFO jetort: Starting HTTP inference service listening on http://0.0.0.0:11433
 
 ## API Reference & Usage Examples
 
-### Chat
-
-`/v1/chat/completions` is not served. JetOrt loads single-pass ONNX models only. A graph with a decoder loop is refused at load and is not executed.
-
----
-
----
-
-### 2. Text Embeddings (`/v1/embeddings` & `/embeddings`)
+### 1. Text Embeddings (`/v1/embeddings` & `/embeddings`)
 
 Compatible with the official OpenAI Python/Node.js SDKs, LangChain, LlamaIndex, and cURL.
 
@@ -538,13 +529,13 @@ models:
 
 ```
 
-JetOrt does not require a model `type`. It detects a decoder loop from the graph and refuses that model. A `genai_config.json` file by itself does not. `engine_kind` is only for the ambiguous case.
+JetOrt does not require a model `type` for standard single-pass models, and rejects graphs containing paired KV-cache tensors (`past_key_values` / `present`).
 System One bundles can use the explicit `task: decision` and optional
 `decision_contract` fields above. The contract is configuration, not a required
 sidecar manifest: JetOrt does not scan model directories for quantization
 pipeline manifests. When omitted, existing companion-file and ONNX-signature
-detection remains available for backward compatibility. Use the
-llama.cpp-style `alias`, `ctx_size`, and `batch_size` names only when an override is needed.
+detection remains available for backward compatibility. Use `alias`, `ctx_size`,
+and `batch_size` only when an override is needed.
 JetOrt's lifecycle control is `load_on_startup`.
 
 #### Decision model configuration
@@ -642,15 +633,14 @@ with `ldconfig`/`ldd` and skipped without downloading or overwriting anything.
    ```bash
    ./scripts/jetson.sh
    ```
-   `jetson.sh` calls `build.sh --target jetson` (CUDA arch 87 from `Cargo.toml`) and then
+   `jetson.sh` runs `cargo build --release` (via `scripts/build.sh`) and then
    `install-user-service.sh`. `--no-service` builds only. `--no-start` installs the unit
-   without restarting it. `deploy.sh` does not compile.
+   without restarting it.
 
-   On NVIDIA systems, deployment enables TensorRT only when all three required components are
-   found: `libnvinfer.so`, `NvInfer.h`, and the ONNX Runtime TensorRT provider library. Detection
-   checks standard Jetson/x86 paths as well as `ldconfig`; the selected Cargo features are printed
-   before compilation. At startup JetOrt logs its compiled providers and each model's automatic
-   priority order (`TensorRT -> CUDA -> CPU`).
+   At runtime on NVIDIA systems, JetOrt uses TensorRT when `libnvinfer.so` and
+   `libonnxruntime_providers_tensorrt.so` are available alongside `libonnxruntime.so`,
+   and falls back cleanly to `CUDA -> CPU` otherwise. At startup JetOrt logs its compiled
+   providers and each model's automatic priority order (`TensorRT -> CUDA -> CPU`).
 
 All setup scripts accept `--force` and `--prefix`. Use `--wheel` for an explicit ORT wheel.
 For a complete fresh installation:

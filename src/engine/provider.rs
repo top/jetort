@@ -515,13 +515,30 @@ pub fn discrete_gpu_trt_builder_policy() -> TrtBuilderPolicy {
     }
 }
 
-/// Select the builder policy for this compile target.
-pub fn trt_builder_policy() -> TrtBuilderPolicy {
-    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        jetson_trt_builder_policy()
+/// Select the builder policy dynamically based on UMA/memory capacity rather than CPU architecture.
+pub fn trt_builder_policy_for(is_uma: bool, total_mb: f64) -> TrtBuilderPolicy {
+    if is_uma {
+        if total_mb > 0.0 && total_mb < 24_000.0 {
+            jetson_trt_builder_policy()
+        } else {
+            TrtBuilderPolicy {
+                optimization_level: 2,
+                max_workspace_mb: 4096,
+                force_sequential_engine_build: true,
+                build_heuristics: false,
+            }
+        }
     } else {
         discrete_gpu_trt_builder_policy()
     }
+}
+
+/// Select the builder policy for the current host.
+pub fn trt_builder_policy() -> TrtBuilderPolicy {
+    trt_builder_policy_for(
+        crate::engine::memory::is_tegra_unified_memory(),
+        crate::engine::memory::get_memory_snapshot().system_total_mb,
+    )
 }
 
 fn trt_workspace_mb(config: &ModelConfig, available_mb: f64) -> usize {
@@ -547,18 +564,15 @@ fn trt_workspace_mb(config: &ModelConfig, available_mb: f64) -> usize {
     dynamic_target.min(policy.max_workspace_mb).max(64)
 }
 
-fn estimated_trt_build_memory_mb(model_size_mb: usize, workspace_mb: usize) -> usize {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        // TensorRT duplicates weights during graph conversion and tactic selection. Jetson also
-        // needs substantial contiguous UMA headroom or NvMap allocations can fail before OOM.
+fn estimated_trt_build_memory_mb(model_size_mb: usize, workspace_mb: usize, is_uma: bool) -> usize {
+    if is_uma {
+        // TensorRT duplicates weights during graph conversion and tactic selection, and
+        // unified-memory SoCs share host/GPU memory so contiguous headroom is required.
         model_size_mb
             .saturating_mul(4)
             .saturating_add(workspace_mb)
             .saturating_add(2048)
-    }
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    {
+    } else {
         (model_size_mb.saturating_mul(5) / 2)
             .saturating_add(workspace_mb)
             .saturating_add(512)
@@ -591,10 +605,11 @@ pub fn is_trt_compilation_feasible(
     }
 
     let snap = crate::engine::memory::get_memory_snapshot();
+    let is_uma = crate::engine::memory::is_tegra_unified_memory();
     let model_size_mb = (file_len / (1024 * 1024)) as usize;
 
     let workspace_mb = trt_workspace_mb(config, snap.system_available_mb);
-    let required_mb = estimated_trt_build_memory_mb(model_size_mb, workspace_mb);
+    let required_mb = estimated_trt_build_memory_mb(model_size_mb, workspace_mb, is_uma);
 
     // Check 1: General available system memory headroom
     if snap.system_available_mb > 0.0 && snap.system_available_mb < required_mb as f64 {
@@ -607,20 +622,15 @@ pub fn is_trt_compilation_feasible(
         );
     }
 
-    // Check 2: NVIDIA Jetson / Tegra UMA hard watermark for cold compilation
-    // Cold compiling any INT8/FP16 TensorRT engine requires a minimum of 2.5 GB free RAM on Jetson
-    // to perform tactic search without risking OOM Killer panic.
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        if snap.system_available_mb > 0.0 && snap.system_available_mb < 2500.0 {
-            return (
-                false,
-                format!(
-                    "System available memory ({:.0} MB) is below the 2500 MB safe watermark for TensorRT cold compilation on Tegra unified memory",
-                    snap.system_available_mb
-                ),
-            );
-        }
+    // Check 2: Unified-memory SoC (Tegra/Jetson) hard watermark for cold compilation
+    if is_uma && snap.system_available_mb > 0.0 && snap.system_available_mb < 2500.0 {
+        return (
+            false,
+            format!(
+                "System available memory ({:.0} MB) is below the 2500 MB safe watermark for TensorRT cold compilation on Tegra unified memory",
+                snap.system_available_mb
+            ),
+        );
     }
 
     (
@@ -1157,20 +1167,15 @@ mod tests {
     use super::estimated_trt_build_memory_mb;
     use super::{
         is_corrupt_trt_engine_error, is_missing_trt_shape_profile_error, jetson_trt_builder_policy,
-        manifest_matches, profiles_for_bounds, trt_builder_policy, trt_cache_is_current,
+        manifest_matches, profiles_for_bounds, trt_builder_policy_for, trt_cache_is_current,
         TrtCacheManifest,
     };
     use crate::engine::provider_chain::TrtProfileBounds;
 
     #[test]
     fn trt_build_estimate_includes_weights_workspace_and_headroom() {
-        let estimated = estimated_trt_build_memory_mb(1024, 512);
-
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        assert_eq!(estimated, 6656);
-
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        assert_eq!(estimated, 3584);
+        assert_eq!(estimated_trt_build_memory_mb(1024, 512, true), 6656);
+        assert_eq!(estimated_trt_build_memory_mb(1024, 512, false), 3584);
     }
 
     #[test]
@@ -1181,16 +1186,13 @@ mod tests {
         assert!(jetson.force_sequential_engine_build);
         assert!(!jetson.build_heuristics);
 
-        let selected = trt_builder_policy();
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            assert_eq!(selected, jetson);
-        }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        {
-            assert_eq!(selected.optimization_level, 3);
-            assert_eq!(selected.max_workspace_mb, 4096);
-        }
+        assert_eq!(trt_builder_policy_for(true, 16_000.0), jetson);
+        assert_eq!(trt_builder_policy_for(true, 64_000.0).optimization_level, 2);
+        assert!(trt_builder_policy_for(true, 64_000.0).force_sequential_engine_build);
+
+        let discrete = trt_builder_policy_for(false, 64_000.0);
+        assert_eq!(discrete.optimization_level, 3);
+        assert_eq!(discrete.max_workspace_mb, 4096);
     }
 
     #[test]

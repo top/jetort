@@ -1,6 +1,6 @@
 # JetOrt INT8-QDQ Quantization & Model Cooking Guide
 
-This document details the standardization and toolchain for converting, calibrating, and bundling ONNX models into high-performance, TensorRT- and CPU-compatible **JetOrt Model Bundles**.
+This document details the standardization and toolchain for converting, calibrating, and bundling non-autoregressive ONNX models into TensorRT- and CPU-compatible **JetOrt Model Bundles**.
 
 ---
 
@@ -17,31 +17,28 @@ Traditional static quantization compresses weights and activations into integer 
 
 ## 2. Using `tools/cooker.py`
 
-The `cooker.py` script automates the transformation of upstream models into self-contained bundles:
+The `cooker.py` script prepares single-pass ONNX models into self-contained bundles:
 
 ```bash
-# 1. Cook an autoregressive LLM (e.g., Qwen 2.5 / Llama 3)
-python tools/cooker.py \
-  --model ./raw_models/qwen2.5-0.5b \
-  --output ./bundles/qwen2.5-0.5b-int8-qdq \
-  --quant int8_qdq \
-  --type llm
-
-# 2. Cook a one-shot Embedding model
+# 1. Cook a single-pass Embedding model
 python tools/cooker.py \
   --model ./raw_models/bge-small-en-v1.5/model.onnx \
   --output ./bundles/bge-small-int8-qdq \
   --quant int8_qdq \
   --type embedding
+
+# 2. Cook a Reranker model
+python tools/cooker.py \
+  --model ./raw_models/bge-reranker-v2-m3/model.onnx \
+  --output ./bundles/bge-reranker-int8-qdq \
+  --quant int8_qdq \
+  --type rerank
 ```
 
-### What `cooker.py` does today
-The script is not the engine's packaging toolchain. A `genai_config.json` it writes is not by itself how JetOrt classifies a model. JetOrt refuses autoregressive models detected from paired KV tensors or a trustworthy decoder marker. A thin `genai_config.json` does not trigger that refusal.
-
-What the current script actually attempts:
-1. **Config synthesis**: If `genai_config.json` is missing and the `--type` / filename heuristic says the model is generative, it writes a config from `config.json`. That file is not a completed cooker contract.
-2. **QDQ attempt**: Calls `onnxruntime.quantization.quantize_static` when that package imports. On failure it copies the ONNX file unchanged.
-3. **Metadata stamping**: When the `onnx` package is installed, it writes `jetort.framework_type` and `jetort.quant_type` onto `model.onnx`.
+### What `cooker.py` does
+1. **QDQ quantization**: Calls `onnxruntime.quantization.quantize_static` when that package imports. On failure (or `--quant none`/`fp16`), it copies the ONNX file unchanged.
+2. **Companion files**: Copies `tokenizer.json`, `tokenizer_config.json`, `config.json`, `vocab.txt`, and `vocab.json` alongside the model.
+3. **Metadata stamping**: When the `onnx` package is installed, it writes `jetort.task` and `jetort.quant_type` onto `model.onnx`.
 
 ---
 
@@ -50,33 +47,29 @@ What the current script actually attempts:
 Before deploying a bundle to production, run the diagnostic validator:
 
 ```bash
-python tools/validate.py ./bundles/qwen2.5-0.5b-int8-qdq
+python tools/validate.py ./bundles/bge-small-int8-qdq
 ```
 
 ### Diagnostic Output Example:
 ```text
 ==================================================================
-📁 Validating JetOrt Model Bundle: ./bundles/qwen2.5-0.5b-int8-qdq
+📁 Validating JetOrt Model Bundle: ./bundles/bge-small-int8-qdq
 ==================================================================
 📄 Bundle Structure Audit:
    • model.onnx:              ✅ Present
-   • genai_config.json:       file present is not an engine kind
    • tokenizer.json:          ✅ Present
    • tokenizer_config.json:   ✅ Present
-   • vision_encoder.onnx:     ⚪ Absent (One-Shot Mode)
-   🔍 GenAI Type: qwen2
-   💬 Jinja2 Chat Template:   ✅ Configured
 
 ==================================================================
 🔍 Validating ONNX Model: model.onnx
 ==================================================================
-📦 File Size: 512.40 MB
+📦 File Size: 32.40 MB
 📋 ONNX IR Version: 8
 📋 Producer: onnxruntime.quantization (1.19.0)
 🏷️ Metadata Properties (3 entries):
    • jetort.engine_version: 2.0
    • jetort.quant_type: int8_qdq
-   • jetort.framework_type: autoregressive
+   • jetort.task: embedding
 
 📊 Quantization Node Census:
    • QuantizeLinear:    142
@@ -97,17 +90,12 @@ Point your JetOrt `config.yaml` to the cooked model bundle:
 ```yaml
 server:
   host: "0.0.0.0"
-  port: 8080
+  port: 11433
 
 models:
-  - name: "qwen2.5-0.5b"
-    path: "./bundles/qwen2.5-0.5b-int8-qdq/model.onnx"
-    provider: "auto"
-    concurrency_limit: 4
-
   - name: "qwen3-embedding"
     path: "./bundles/qwen3-embedding-0.6b/model.onnx"
-    provider: "auto"
+    providers: ["auto"]
 
   # Decision models use the same ONNX loading path. Contract selection is
   # explicit configuration; no quantization manifest is required at runtime.
@@ -119,8 +107,7 @@ models:
     providers: ["auto"]
 ```
 
-For decision models, the runtime configuration has two decision-specific
-properties:
+For decision models, the runtime configuration has two decision-specific properties:
 
 | Property | Values |
 |---|---|
@@ -130,8 +117,7 @@ properties:
 Use `task: decision` to select the public decision capability and
 `decision_contract: d1` to select the d1 prompt/readout protocol. These fields
 are optional for backward compatibility; when omitted, JetOrt keeps its
-existing graph and companion-file detection. The quantization pipeline does
-not need to generate a manifest that JetOrt must discover or load.
+existing graph and companion-file detection.
 
 Start the engine:
 ```bash

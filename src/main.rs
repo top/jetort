@@ -35,7 +35,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tensorrt = cfg!(feature = "tensorrt"),
         coreml = cfg!(feature = "coreml"),
         directml = cfg!(feature = "directml"),
-        cuda_arch = option_env!("JETORT_CUDA_ARCH").unwrap_or(""),
         "compiled execution providers"
     );
 
@@ -159,12 +158,7 @@ fn precompile_missing_caches(
             continue;
         };
         let inspection = jetort::engine::session::inspect_or_fallback(&model_path, model);
-        let probe = jetort::engine::header_prober::probe_model_bundle(
-            &model_path,
-            Some(&inspection),
-            model.engine_kind,
-        );
-        if probe.kind != jetort::config::EngineKind::OneShot {
+        if jetort::engine::onnx_introspect::has_paired_kv_cache(&inspection) {
             continue;
         }
         let cache_dir = jetort::engine::provider::trt_cache_dir(model);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Jetson convenience wrapper. Build parameters live here; compilation is build.sh.
+# Build JetOrt on Jetson and optionally install/start the user systemd service.
 
 set -euo pipefail
 
@@ -12,9 +12,8 @@ usage() {
     cat <<'EOF'
 Usage: jetson.sh [--no-service] [--no-start]
 
-Fills Jetson CUDA architecture 87 (Cargo.toml package.metadata.hardware.cuda_arch)
-and calls scripts/build.sh --target jetson. Then installs the user systemd unit
-and starts it, which is how the server runs on device.
+Builds target/release/jetort (`cargo build --release`) and installs/starts the
+user systemd service (~/.config/systemd/user/jetort.service).
 EOF
 }
 
@@ -28,26 +27,8 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
-# Jetson Orin is compute capability 8.7. build.sh forwards CUDA_ARCH to the compiler.
-CUDA_ARCH="$(awk '
-    /^\[package.metadata.hardware\]$/ { section=1; next }
-    /^\[/ { section=0 }
-    section && /^cuda_arch[[:space:]]*=/ {
-        gsub(/[^0-9]/, "", $0)
-        print $0
-        exit
-    }
-' "$PROJECT_ROOT/Cargo.toml")"
-CUDA_ARCH="${CUDA_ARCH:-87}"
-export JETORT_CUDA_ARCH="$CUDA_ARCH"
-export TARGET_CUDA_ARCH="$CUDA_ARCH"
-export CMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH"
+"$SCRIPT_DIR/build.sh"
 
-"$SCRIPT_DIR/build.sh" --target jetson
-
-# --- install (not a second build) ---
-# The user systemd unit used to be mixed into deploy.sh. Library setup stays in
-# setup_onnxruntime.sh.
 if [ "$INSTALL_SERVICE" = true ]; then
     if [ "$START_SERVICE" = true ]; then
         "$SCRIPT_DIR/install-user-service.sh"

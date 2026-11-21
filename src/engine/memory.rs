@@ -15,7 +15,7 @@ pub struct MemorySnapshot {
 }
 
 /// Retrieve current system and process memory metrics.
-/// On Linux (Jetson Orin/Xavier/Tegra), inspects /proc/self/status and /proc/meminfo.
+/// On Linux, inspects /proc/self/status and /proc/meminfo.
 #[allow(unused_mut)]
 pub fn get_memory_snapshot() -> MemorySnapshot {
     let mut snap = MemorySnapshot::default();
@@ -80,6 +80,25 @@ pub fn get_memory_snapshot() -> MemorySnapshot {
 fn parse_kb_val(s: &str) -> Option<f64> {
     let num_str = s.trim().split_whitespace().next()?;
     num_str.parse::<f64>().ok()
+}
+
+/// Returns true when running on an NVIDIA Tegra/Jetson unified-memory SoC.
+pub fn is_tegra_unified_memory() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if std::path::Path::new("/etc/nv_tegra_release").exists()
+            || std::path::Path::new("/dev/nvhost-gpu").exists()
+        {
+            return true;
+        }
+        if let Ok(compat) = fs::read("/proc/device-tree/compatible") {
+            let lower = String::from_utf8_lossy(&compat).to_ascii_lowercase();
+            if lower.contains("tegra") || lower.contains("jetson") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Trims glibc free heap arenas back to the OS.

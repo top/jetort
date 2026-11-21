@@ -1,57 +1,21 @@
 #!/usr/bin/env python3
 """
 JetOrt Model Cooker & Quantization CLI (cooker.py)
-Automates the conversion of upstream models (Hugging Face / Safetensors / Local ONNX)
-into production-ready JetOrt bundles with:
-1. Topology decoupling (optional vision/audio encoder splitting)
-2. Automated genai_config.json synthesis from Hugging Face config.json
-3. Standards-compliant INT8-QDQ quantization (TensorRT & CPU VNNI compatible)
-4. ModelProto metadata_props injection
+Automates preparing non-autoregressive ONNX models (embeddings, rerankers,
+decision models, classifiers, ASR) into JetOrt bundles with:
+1. Standards-compliant INT8-QDQ quantization (TensorRT & CPU VNNI compatible)
+2. Companion tokenizer/config copying
+3. ModelProto metadata_props injection
 """
 
-import sys
-import os
-import json
-import shutil
 import argparse
+import shutil
 from pathlib import Path
 
 try:
     import onnx
-    from onnx import helper
 except ImportError:
     onnx = None
-
-
-def synthesize_genai_config(hf_config: dict, model_type: str = "generic") -> dict:
-    """Synthesizes standard genai_config.json from Hugging Face config.json"""
-    vocab_size = hf_config.get("vocab_size", 32000)
-    bos_token_id = hf_config.get("bos_token_id", 1)
-    eos_token_id = hf_config.get("eos_token_id", 2)
-    if isinstance(eos_token_id, list):
-        eos_token_id = eos_token_id[0] if eos_token_id else 2
-
-    max_length = hf_config.get("max_position_embeddings", 4096)
-    arch = hf_config.get("model_type", model_type)
-
-    return {
-        "model": {
-            "type": arch,
-            "vocab_size": vocab_size,
-            "bos_token_id": bos_token_id,
-            "eos_token_id": eos_token_id,
-            "pad_token_id": hf_config.get("pad_token_id", eos_token_id),
-            "context_length": max_length,
-        },
-        "search": {
-            "max_length": max_length,
-            "min_length": 1,
-            "temperature": 0.7,
-            "top_p": 0.95,
-            "repetition_penalty": 1.1,
-            "do_sample": True,
-        }
-    }
 
 
 def inject_metadata_props(model_path: Path, properties: dict):
@@ -74,7 +38,12 @@ def inject_metadata_props(model_path: Path, properties: dict):
 def quantize_to_int8_qdq(input_onnx: Path, output_onnx: Path):
     """Performs INT8-QDQ static quantization using onnxruntime.quantization"""
     try:
-        from onnxruntime.quantization import quantize_static, QuantType, QuantFormat, CalibrationDataReader
+        from onnxruntime.quantization import (
+            CalibrationDataReader,
+            QuantFormat,
+            QuantType,
+            quantize_static,
+        )
     except ImportError:
         print("⚠️ Warning: 'onnxruntime' or 'onnxruntime.quantization' not installed.")
         print("   Copying model without re-quantizing. Install with: pip install onnxruntime onnx")
@@ -82,13 +51,13 @@ def quantize_to_int8_qdq(input_onnx: Path, output_onnx: Path):
         return
 
     print(f"⚡ Applying INT8-QDQ static quantization: {input_onnx.name} -> {output_onnx.name}...")
-    
-    # Simple synthetic calibration reader for standard graphs
+
     class SyntheticDataReader(CalibrationDataReader):
         def __init__(self, model_path):
-            import onnxruntime as ort
             import numpy as np
-            session = ort.InferenceSession(str(model_path), providers=['CPUExecutionProvider'])
+            import onnxruntime as ort
+
+            session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
             self.inputs = session.get_inputs()
             self.count = 0
             self.max_batches = 8
@@ -97,13 +66,14 @@ def quantize_to_int8_qdq(input_onnx: Path, output_onnx: Path):
             if self.count >= self.max_batches:
                 return None
             import numpy as np
+
             self.count += 1
             feed = {}
             for inp in self.inputs:
                 shape = [1 if (d is None or isinstance(d, str) or d < 1) else d for d in inp.shape]
-                if inp.type == 'tensor(int64)':
+                if inp.type == "tensor(int64)":
                     feed[inp.name] = np.ones(shape, dtype=np.int64)
-                elif inp.type == 'tensor(float)':
+                elif inp.type == "tensor(float)":
                     feed[inp.name] = np.random.randn(*shape).astype(np.float32)
                 else:
                     feed[inp.name] = np.zeros(shape, dtype=np.int64)
@@ -131,23 +101,19 @@ def cook_bundle(
     model_source: str,
     output_dir: Path,
     quant_mode: str = "int8_qdq",
-    paradigm: str = "auto",
+    task: str = "auto",
 ):
-    print(f"\n==================================================================")
-    print(f"🚀 JetOrt Model Cooker Pipeline")
+    print("\n==================================================================")
+    print("🚀 JetOrt Model Cooker Pipeline")
     print(f"   • Source: {model_source}")
     print(f"   • Target Bundle: {output_dir}")
     print(f"   • Quantization: {quant_mode}")
-    print(f"   • Paradigm: {paradigm}")
-    print(f"==================================================================")
+    print(f"   • Task: {task}")
+    print("==================================================================")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     source_path = Path(model_source)
 
-    hf_config = {}
-    is_autoregressive = False
-
-    # 1. Process local directory or single ONNX file
     if source_path.is_file():
         target_model = output_dir / "model.onnx"
         if quant_mode == "int8_qdq":
@@ -156,15 +122,13 @@ def cook_bundle(
             shutil.copy2(source_path, target_model)
 
         parent = source_path.parent
-        # Copy companion tokenizer files if found
-        for fname in ["tokenizer.json", "tokenizer_config.json", "config.json"]:
+        for fname in ["tokenizer.json", "tokenizer_config.json", "config.json", "vocab.txt", "vocab.json"]:
             cand = parent / fname
             if cand.exists():
                 shutil.copy2(cand, output_dir / fname)
                 print(f"📋 Copied companion file: {fname}")
 
     elif source_path.is_dir():
-        # Copy directory contents
         for item in source_path.iterdir():
             if item.is_file():
                 if item.name.endswith(".onnx"):
@@ -178,63 +142,35 @@ def cook_bundle(
                 print(f"📋 Copied: {item.name}")
     else:
         print(f"ℹ️ Model source appears to be a Hugging Face model ID: {model_source}")
-        print("   Use 'huggingface-cli download {} --local-dir {}' to download files first.".format(model_source, output_dir))
+        print(f"   Use 'hf download {model_source} --local-dir {output_dir}' to download files first.")
         return
 
-    # Check for config.json to synthesize genai_config.json
-    cfg_file = output_dir / "config.json"
-    if cfg_file.exists():
-        try:
-            with open(cfg_file, "r", encoding="utf-8") as f:
-                hf_config = json.load(f)
-        except Exception:
-            pass
-
-    # Check if this model is an autoregressive LLM
-    if paradigm == "llm" or paradigm == "autoregressive":
-        is_autoregressive = True
-    elif paradigm == "auto":
-        if (output_dir / "genai_config.json").exists():
-            is_autoregressive = True
-        elif "model_type" in hf_config and any(k in hf_config["model_type"] for k in ["qwen", "llama", "phi", "gpt", "minicpm", "gemma"]):
-            is_autoregressive = True
-
-    # Auto-synthesize genai_config.json if not present
-    genai_cfg_file = output_dir / "genai_config.json"
-    if is_autoregressive and not genai_cfg_file.exists():
-        print("⚙️ Synthesizing standard genai_config.json from config.json...")
-        genai_data = synthesize_genai_config(hf_config)
-        with open(genai_cfg_file, "w", encoding="utf-8") as f:
-            json.dump(genai_data, f, indent=2)
-        print("✅ Created genai_config.json")
-
-    # Inject JetOrt metadata stamps into model.onnx
     model_file = output_dir / "model.onnx"
     if model_file.exists():
         metadata = {
             "jetort.engine_version": "2.0",
             "jetort.quant_type": quant_mode,
-            "jetort.framework_type": "autoregressive" if is_autoregressive else "one_shot",
+            "jetort.task": task,
         }
         inject_metadata_props(model_file, metadata)
 
     print(f"\n🎉 Model bundle successfully assembled at: {output_dir}")
-    print("   Run 'python tools/validate.py {}' to verify bundle health.".format(output_dir))
+    print(f"   Run 'python tools/validate.py {output_dir}' to verify bundle health.")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="JetOrt Model Cooker & Quantizer")
+    parser = argparse.ArgumentParser(description="JetOrt Non-Autoregressive Model Cooker & Quantizer")
     parser.add_argument("--model", type=str, required=True, help="Path to input ONNX file or directory")
     parser.add_argument("--output", type=str, required=True, help="Destination directory for model bundle")
     parser.add_argument("--quant", type=str, default="int8_qdq", choices=["int8_qdq", "fp16", "none"], help="Quantization format")
-    parser.add_argument("--type", type=str, default="auto", choices=["auto", "llm", "embedding", "rerank", "asr"], help="Model paradigm")
+    parser.add_argument("--type", type=str, default="auto", choices=["auto", "embedding", "rerank", "decision", "classification", "asr"], help="Model task")
 
     args = parser.parse_args()
     cook_bundle(
         model_source=args.model,
         output_dir=Path(args.output),
         quant_mode=args.quant,
-        paradigm=args.type,
+        task=args.type,
     )
 
 
