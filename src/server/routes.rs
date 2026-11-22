@@ -82,7 +82,14 @@ async fn request_logging_middleware(req: Request, next: Next) -> Response {
         "request started"
     );
 
+    let mut abort_guard = RequestCompletionGuard {
+        span: span.clone(),
+        started,
+        completed: false,
+    };
+
     let mut response = next.run(req).instrument(span.clone()).await;
+    abort_guard.completed = true;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let memory = crate::engine::memory::get_memory_snapshot();
     tracing::info!(
@@ -97,6 +104,24 @@ async fn request_logging_middleware(req: Request, next: Next) -> Response {
         response.headers_mut().insert("x-request-id", value);
     }
     response
+}
+
+struct RequestCompletionGuard {
+    span: tracing::Span,
+    started: std::time::Instant,
+    completed: bool,
+}
+
+impl Drop for RequestCompletionGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            tracing::warn!(
+                parent: &self.span,
+                latency_ms = self.started.elapsed().as_secs_f64() * 1000.0,
+                "request aborted before completion"
+            );
+        }
+    }
 }
 
 pub fn create_router(registry: ModelRegistry) -> Router {

@@ -1072,8 +1072,10 @@ pub fn configure_builder_for_provider_with_precision(
                 let trt = build_tensorrt_ep(config, _trt_precision, _model_path);
 
                 // Register TensorRT standalone (do NOT attach CUDA EP inside the same session;
-                // fallback is handled cleanly by the candidate providers loop in ModelSession::load)
-                Ok(builder.with_execution_providers([trt.build()])?)
+                // fallback is handled cleanly by the candidate providers loop in ModelSession::load).
+                // error_on_failure() is required so ORT registration/dlopen failures surface as Err
+                // instead of silently degrading the session to CPUExecutionProvider.
+                Ok(builder.with_execution_providers([trt.build().error_on_failure()])?)
             }
             #[cfg(not(feature = "tensorrt"))]
             {
@@ -1087,7 +1089,7 @@ pub fn configure_builder_for_provider_with_precision(
             {
                 info!(model = %config.name, "Configuring CUDA Execution Provider...");
                 let cuda = build_cuda_ep(config);
-                Ok(builder.with_execution_providers([cuda.build()])?)
+                Ok(builder.with_execution_providers([cuda.build().error_on_failure()])?)
             }
             #[cfg(not(feature = "cuda"))]
             {
@@ -1101,7 +1103,9 @@ pub fn configure_builder_for_provider_with_precision(
             {
                 info!(model = %config.name, "Configuring CoreML Execution Provider...");
                 let coreml = ort::ep::CoreML::default();
-                return Ok(builder.with_execution_providers([coreml.build()])?);
+                return Ok(
+                    builder.with_execution_providers([coreml.build().error_on_failure()])?,
+                );
             }
             #[cfg(not(feature = "coreml"))]
             {
@@ -1115,7 +1119,7 @@ pub fn configure_builder_for_provider_with_precision(
             {
                 info!(model = %config.name, "Configuring DirectML Execution Provider...");
                 let dml = ort::ep::DirectML::default();
-                return Ok(builder.with_execution_providers([dml.build()])?);
+                return Ok(builder.with_execution_providers([dml.build().error_on_failure()])?);
             }
             #[cfg(not(feature = "directml"))]
             {

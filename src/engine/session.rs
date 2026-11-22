@@ -656,6 +656,8 @@ pub struct OneShotSession {
     pub trt_profile: Option<TrtProfileBounds>,
     /// Lazily created next-backend pool (CUDA then CPU) for over-profile shapes.
     fallback_pool: Mutex<Option<(String, crate::engine::session_pool::SessionPool)>>,
+    /// Serializes lazy fallback session creation so concurrent requests don't double-build.
+    fallback_init_lock: Mutex<()>,
     pub decision_temperatures: Option<DecisionTemperatures>,
     pub openjev: Option<OpenJevCalibration>,
     pub d1_calibration: Option<D1Calibration>,
@@ -1611,6 +1613,7 @@ impl OneShotSession {
             model_config: config.clone(),
             trt_profile,
             fallback_pool: Mutex::new(None),
+            fallback_init_lock: Mutex::new(()),
             decision_temperatures,
             openjev,
             d1_calibration,
@@ -1631,6 +1634,15 @@ impl OneShotSession {
     fn ensure_fallback_pool(
         &self,
     ) -> Result<(String, crate::engine::session_pool::SessionPool), AppError> {
+        {
+            let guard = self.fallback_pool.lock();
+            if let Some((name, pool)) = guard.as_ref() {
+                return Ok((name.clone(), pool.clone()));
+            }
+        }
+        // Hold init lock across the slow builder/commit so concurrent over-profile requests wait
+        // and share one fallback session instead of racing to allocate duplicate GPU sessions.
+        let _init_guard = self.fallback_init_lock.lock();
         {
             let guard = self.fallback_pool.lock();
             if let Some((name, pool)) = guard.as_ref() {
