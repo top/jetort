@@ -829,6 +829,9 @@ pub fn introspect_onnx_inputs(path: &Path) -> std::io::Result<Vec<OnnxInputTenso
         config_dir: None,
         n_ctx: None,
         n_batch: 512,
+        truncate: true,
+        batch_window_ms: 0,
+        fallback_idle_secs: 300,
     };
     let inspection = inspect_onnx_model(path, &dummy_config)?;
     Ok(inspection.inputs)

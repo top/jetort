@@ -31,6 +31,9 @@ pub struct EmbeddingRequest {
     pub encoding_format: Option<String>,
     #[serde(default)]
     pub user: Option<String>,
+    /// Override model default truncation policy (`true` truncates, `false` rejects with HTTP 400).
+    #[serde(default)]
+    pub truncate: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +68,9 @@ pub struct RerankRequest {
     pub documents: Vec<String>,
     #[serde(default)]
     pub top_n: Option<usize>,
+    /// Override model default truncation policy (`true` truncates, `false` rejects with HTTP 400).
+    #[serde(default)]
+    pub truncate: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

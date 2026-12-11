@@ -473,4 +473,27 @@ async fn test_health_memory_endpoint() {
     let json: Value = serde_json::from_slice(&body).unwrap();
     assert!(json.get("process_rss_mb").is_some());
     assert!(json.get("system_available_mb").is_some());
+    assert!(json.get("models").is_some());
+}
+
+#[tokio::test]
+async fn test_prometheus_metrics_endpoint() {
+    let registry = ModelRegistry::new();
+    let app = create_router(registry);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(text.contains("jetort_process_rss_mb"));
+    assert!(text.contains("jetort_system_available_mb"));
 }

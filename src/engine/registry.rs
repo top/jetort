@@ -196,6 +196,14 @@ impl Drop for ModelLease {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ModelMetricsReport {
+    pub model: String,
+    pub provider: String,
+    pub fallback_active: Option<String>,
+    pub metrics: crate::engine::metrics::MetricsSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ModelStatus {
     pub name: String,
     pub alias: Option<String>,
@@ -287,6 +295,31 @@ impl ModelRegistry {
             "model registry initialization completed"
         );
         self.initialized.store(true, Ordering::Release);
+        self.spawn_fallback_reaper();
+    }
+
+    fn spawn_fallback_reaper(&self) {
+        let registry = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let _ = registry.reclaim_idle_fallbacks(false).await;
+            }
+        });
+    }
+
+    /// Reclaim idle over-profile fallback sessions across all loaded models.
+    pub async fn reclaim_idle_fallbacks(&self, force: bool) -> usize {
+        let sessions = self.list_model_sessions().await;
+        let mut reclaimed = 0usize;
+        for session in sessions {
+            if session.evict_idle_fallback(None, force) {
+                reclaimed += 1;
+            }
+        }
+        reclaimed
     }
 
     async fn find_entry(&self, name: &str) -> Option<Arc<ModelEntry>> {
@@ -547,6 +580,11 @@ impl ModelRegistry {
     }
 
     async fn evict_until_available(&self, required_mb: usize, protected: Option<&str>) {
+        // First reclaim any idle secondary fallback sessions before unloading primary models.
+        let initial_avail = crate::engine::memory::get_memory_snapshot().system_available_mb;
+        if initial_avail > 0.0 && initial_avail < required_mb as f64 {
+            let _ = self.reclaim_idle_fallbacks(true).await;
+        }
         loop {
             let available = crate::engine::memory::get_memory_snapshot().system_available_mb;
             if available <= 0.0 || available >= required_mb as f64 {
@@ -633,6 +671,19 @@ impl ModelRegistry {
                     .expect("model runtime poisoned")
                     .session
                     .clone()
+            })
+            .collect()
+    }
+
+    pub async fn model_metrics_reports(&self) -> Vec<ModelMetricsReport> {
+        let sessions = self.list_model_sessions().await;
+        sessions
+            .into_iter()
+            .map(|session| ModelMetricsReport {
+                model: session.name().to_string(),
+                provider: session.active_provider().to_string(),
+                fallback_active: session.fallback_active_provider(),
+                metrics: session.metrics_snapshot(),
             })
             .collect()
     }

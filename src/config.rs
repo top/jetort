@@ -121,6 +121,21 @@ pub struct ModelConfig {
     #[serde(default = "default_max_batch_size")]
     pub max_batch_size: usize,
 
+    /// Default policy when an input exceeds the model context: `true` truncates (keeping the
+    /// model's special tokens and prompt suffix), `false` rejects with HTTP 400.
+    /// Requests may override it with a `truncate` field.
+    #[serde(default = "default_true")]
+    pub truncate: bool,
+
+    /// Optional extra milliseconds the scheduler waits to merge concurrent requests.
+    /// `0` (default) never delays: requests still merge whenever the device is busy.
+    #[serde(default, alias = "batch_window")]
+    pub batch_window_ms: u64,
+
+    /// Seconds an unused over-profile fallback session stays resident before it is released.
+    #[serde(default = "default_fallback_idle_secs", alias = "fallback_ttl_secs")]
+    pub fallback_idle_secs: u64,
+
     #[serde(default)]
     pub trt_cache_dir: Option<String>,
 
@@ -226,6 +241,10 @@ fn default_true() -> bool {
 
 fn default_providers() -> Vec<String> {
     vec!["auto".to_string()]
+}
+
+fn default_fallback_idle_secs() -> u64 {
+    300
 }
 
 fn default_max_batch_size() -> usize {

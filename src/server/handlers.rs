@@ -21,8 +21,79 @@ pub async fn live_check() -> Json<ServerLiveResponse> {
     Json(ServerLiveResponse { live: true })
 }
 
-pub async fn memory_check() -> Json<crate::engine::memory::MemorySnapshot> {
-    Json(crate::engine::memory::get_memory_snapshot())
+pub async fn memory_check(
+    State(registry): State<ModelRegistry>,
+) -> Json<serde_json::Value> {
+    let snap = crate::engine::memory::get_memory_snapshot();
+    let models = registry.model_metrics_reports().await;
+    let mut obj = serde_json::to_value(&snap).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert(
+            "models".to_string(),
+            serde_json::to_value(&models).unwrap_or_else(|_| serde_json::json!([])),
+        );
+    }
+    Json(obj)
+}
+
+pub async fn prometheus_metrics(
+    State(registry): State<ModelRegistry>,
+) -> (
+    [(axum::http::header::HeaderName, &'static str); 1],
+    String,
+) {
+    let snap = crate::engine::memory::get_memory_snapshot();
+    let reports = registry.model_metrics_reports().await;
+    let mut out = String::with_capacity(2048);
+
+    out.push_str("# HELP jetort_process_rss_mb Process resident set size in MiB.\n");
+    out.push_str("# TYPE jetort_process_rss_mb gauge\n");
+    out.push_str(&format!("jetort_process_rss_mb {:.3}\n", snap.process_rss_mb));
+    out.push_str("# HELP jetort_system_available_mb System available memory in MiB.\n");
+    out.push_str("# TYPE jetort_system_available_mb gauge\n");
+    out.push_str(&format!(
+        "jetort_system_available_mb {:.3}\n",
+        snap.system_available_mb
+    ));
+
+    let mut emitted_headers = std::collections::HashSet::new();
+    for report in &reports {
+        let model = escape_prom_label(&report.model);
+        let provider = escape_prom_label(&report.provider);
+        for (name, help, value) in report.metrics.counters() {
+            let metric_name = format!("jetort_model_{name}_total");
+            if emitted_headers.insert(metric_name.clone()) {
+                out.push_str(&format!("# HELP {metric_name} {help}\n"));
+                out.push_str(&format!("# TYPE {metric_name} counter\n"));
+            }
+            out.push_str(&format!(
+                "{metric_name}{{model=\"{model}\",provider=\"{provider}\"}} {value}\n"
+            ));
+        }
+        if emitted_headers.insert("jetort_model_fallback_active".to_string()) {
+            out.push_str(
+                "# HELP jetort_model_fallback_active Whether an over-profile fallback session is currently resident (1 or 0).\n",
+            );
+            out.push_str("# TYPE jetort_model_fallback_active gauge\n");
+        }
+        let active = if report.fallback_active.is_some() { 1 } else { 0 };
+        let fb = escape_prom_label(report.fallback_active.as_deref().unwrap_or("none"));
+        out.push_str(&format!(
+            "jetort_model_fallback_active{{model=\"{model}\",provider=\"{provider}\",fallback=\"{fb}\"}} {active}\n"
+        ));
+    }
+
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        out,
+    )
+}
+
+fn escape_prom_label(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
 pub async fn ready_check(
@@ -241,20 +312,15 @@ pub async fn model_infer(
 pub async fn openai_embeddings(
     State(registry): State<ModelRegistry>,
     Json(request): Json<EmbeddingRequest>,
-) -> Result<Json<EmbeddingResponse>, AppError> {
+) -> Result<(axum::http::HeaderMap, Json<EmbeddingResponse>), AppError> {
     let started = Instant::now();
     let session = registry.acquire_model(&request.model).await?;
-    let queue_started = Instant::now();
-    let _permit = session.acquire_permit().await?;
-    let queue_ms = queue_started.elapsed().as_secs_f64() * 1000.0;
     let texts = request.input.into_vec();
     let text_count = texts.len();
 
-    let task = tokio::task::spawn_blocking(move || session.embed_texts(texts));
-
-    let (raw_embeddings, prompt_tokens, backend) = task
-        .await
-        .map_err(|e| AppError::Internal(format!("Embedding task join error: {}", e)))??;
+    let (raw_embeddings, prompt_tokens, backend, truncated_items) = session
+        .embed_texts_batched(texts, request.truncate)
+        .await?;
     timings::log_one_shot(&OneShotTimings {
         task: "embedding".into(),
         model: request.model.clone(),
@@ -262,7 +328,7 @@ pub async fn openai_embeddings(
         items: text_count,
         input_tokens: prompt_tokens,
         eval_ms: started.elapsed().as_secs_f64() * 1000.0,
-        queue_ms,
+        queue_ms: 0.0,
     });
 
     let target_dim = request.dimensions;
@@ -289,37 +355,47 @@ pub async fn openai_embeddings(
         })
         .collect();
 
-    Ok(Json(EmbeddingResponse {
-        object: "list".to_string(),
-        data,
-        model: request.model,
-        usage: EmbeddingUsage {
-            prompt_tokens,
-            total_tokens: prompt_tokens,
-        },
-    }))
+    let mut headers = axum::http::HeaderMap::new();
+    if truncated_items > 0 {
+        headers.insert(
+            axum::http::header::HeaderName::from_static("x-jetort-truncated"),
+            axum::http::HeaderValue::from_static("true"),
+        );
+        if let Ok(val) = axum::http::HeaderValue::from_str(&truncated_items.to_string()) {
+            headers.insert(
+                axum::http::header::HeaderName::from_static("x-jetort-truncated-items"),
+                val,
+            );
+        }
+    }
+
+    Ok((
+        headers,
+        Json(EmbeddingResponse {
+            object: "list".to_string(),
+            data,
+            model: request.model,
+            usage: EmbeddingUsage {
+                prompt_tokens,
+                total_tokens: prompt_tokens,
+            },
+        }),
+    ))
 }
 
 // Rerank Endpoint
 pub async fn rerank(
     State(registry): State<ModelRegistry>,
     Json(request): Json<RerankRequest>,
-) -> Result<Json<RerankResponse>, AppError> {
+) -> Result<(axum::http::HeaderMap, Json<RerankResponse>), AppError> {
     let started = Instant::now();
     let session = registry.acquire_model(&request.model).await?;
-    let queue_started = Instant::now();
-    let _permit = session.acquire_permit().await?;
-    let queue_ms = queue_started.elapsed().as_secs_f64() * 1000.0;
     let query = request.query.clone();
     let docs = request.documents.clone();
 
-    let docs_for_task = docs.clone();
-    let task =
-        tokio::task::spawn_blocking(move || session.rerank_documents(&query, &docs_for_task));
-
-    let (scores, prompt_tokens, backend) = task
-        .await
-        .map_err(|e| AppError::Internal(format!("Rerank task join error: {}", e)))??;
+    let (scores, prompt_tokens, backend, truncated_items) = session
+        .rerank_documents_batched(query, docs.clone(), request.truncate)
+        .await?;
     timings::log_one_shot(&OneShotTimings {
         task: "rerank".into(),
         model: request.model.clone(),
@@ -327,7 +403,7 @@ pub async fn rerank(
         items: docs.len(),
         input_tokens: prompt_tokens,
         eval_ms: started.elapsed().as_secs_f64() * 1000.0,
-        queue_ms,
+        queue_ms: 0.0,
     });
 
     let mut results: Vec<RerankResult> = scores
@@ -351,25 +427,42 @@ pub async fn rerank(
         results.truncate(top_n);
     }
 
-    Ok(Json(RerankResponse {
-        id: "rerank-0".to_string(),
-        model: request.model,
-        results,
-        usage: crate::protocol::openai_v1::RerankUsage {
-            prompt_tokens,
-            total_tokens: prompt_tokens,
-        },
-        meta: crate::protocol::openai_v1::RerankMeta {
-            api_version: crate::protocol::openai_v1::RerankMetaApiVersion {
-                version: "1".to_string(),
+    let mut headers = axum::http::HeaderMap::new();
+    if truncated_items > 0 {
+        headers.insert(
+            axum::http::header::HeaderName::from_static("x-jetort-truncated"),
+            axum::http::HeaderValue::from_static("true"),
+        );
+        if let Ok(val) = axum::http::HeaderValue::from_str(&truncated_items.to_string()) {
+            headers.insert(
+                axum::http::header::HeaderName::from_static("x-jetort-truncated-items"),
+                val,
+            );
+        }
+    }
+
+    Ok((
+        headers,
+        Json(RerankResponse {
+            id: "rerank-0".to_string(),
+            model: request.model,
+            results,
+            usage: crate::protocol::openai_v1::RerankUsage {
+                prompt_tokens,
+                total_tokens: prompt_tokens,
             },
-            billed_units: serde_json::json!({ "search_units": 1 }),
-            tokens: crate::protocol::openai_v1::RerankTokens {
-                input_tokens: prompt_tokens,
-                output_tokens: 0,
+            meta: crate::protocol::openai_v1::RerankMeta {
+                api_version: crate::protocol::openai_v1::RerankMetaApiVersion {
+                    version: "1".to_string(),
+                },
+                billed_units: serde_json::json!({ "search_units": 1 }),
+                tokens: crate::protocol::openai_v1::RerankTokens {
+                    input_tokens: prompt_tokens,
+                    output_tokens: 0,
+                },
             },
-        },
-    }))
+        }),
+    ))
 }
 
 // OpenAI-compatible Audio Transcriptions (Non-autoregressive ASR: SenseVoice / Paraformer)

@@ -145,3 +145,54 @@ pub fn log_memory_milestone(label: &str, before: Option<&MemorySnapshot>) -> Mem
 
     now
 }
+
+/// Computes a dynamic activation/attention tile memory budget in bytes from
+/// either an explicit CUDA arena limit (minus model weights) or available system memory.
+pub fn estimate_tile_budget_bytes_for(
+    cuda_limit_mb: Option<usize>,
+    model_file_bytes: u64,
+    system_available_mb: f64,
+) -> usize {
+    const MIB: u64 = 1024 * 1024;
+    const MIN_BUDGET: u64 = 32 * MIB;
+    const MAX_BUDGET: u64 = 1024 * MIB;
+
+    if let Some(limit_mb) = cuda_limit_mb {
+        let limit_bytes = (limit_mb as u64).saturating_mul(MIB);
+        let headroom = limit_bytes.saturating_sub(model_file_bytes);
+        return (headroom / 4).clamp(MIN_BUDGET, 512 * MIB) as usize;
+    }
+
+    if system_available_mb > 0.0 {
+        let avail_bytes = (system_available_mb * MIB as f64) as u64;
+        return (avail_bytes / 10).clamp(64 * MIB, MAX_BUDGET) as usize;
+    }
+
+    (256 * MIB) as usize
+}
+
+pub fn estimate_tile_budget_bytes(cuda_limit_mb: Option<usize>, model_file_bytes: u64) -> usize {
+    let snap = get_memory_snapshot();
+    estimate_tile_budget_bytes_for(cuda_limit_mb, model_file_bytes, snap.system_available_mb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::estimate_tile_budget_bytes_for;
+
+    #[test]
+    fn tile_budget_scales_with_cuda_headroom_and_system_memory() {
+        const MIB: usize = 1024 * 1024;
+        // 2048 MB limit with 1200 MB weights -> 848 MB headroom -> 212 MB budget
+        let constrained = estimate_tile_budget_bytes_for(Some(2048), 1200 * MIB as u64, 36_000.0);
+        assert_eq!(constrained, 212 * MIB);
+
+        // Unlimited CUDA arena with 36,000 MB free -> capped at 1024 MB
+        let abundant = estimate_tile_budget_bytes_for(None, 1200 * MIB as u64, 36_000.0);
+        assert_eq!(abundant, 1024 * MIB);
+
+        // Tight free memory (2000 MB) -> 200 MB budget
+        let moderate = estimate_tile_budget_bytes_for(None, 0, 2000.0);
+        assert_eq!(moderate, 200 * MIB);
+    }
+}

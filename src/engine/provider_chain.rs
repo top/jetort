@@ -263,12 +263,19 @@ pub const TRT_PAD_BUCKETS: [usize; 4] = [128, 256, 512, 1024];
 /// Hard cap when synthesizing a new TensorRT profile max sequence.
 /// On tight unified-memory SoCs (<24 GB), multi-layer transformers require
 /// quadratic tactic workspace; capping default auto-profile sequence to 512 prevents allocation failures.
+/// Mid-size unified memory (<48 GB) caps at 2048; >=48 GB UMA or discrete GPUs allow up to 4096.
 /// Longer inputs seamlessly fall back to CUDA/CPU at runtime.
 pub fn trt_profile_seq_cap_for(is_uma: bool, system_total_mb: f64) -> usize {
-    if is_uma && system_total_mb > 0.0 && system_total_mb < 24_000.0 {
-        512
+    if is_uma && system_total_mb > 0.0 {
+        if system_total_mb < 24_000.0 {
+            512
+        } else if system_total_mb < 48_000.0 {
+            2048
+        } else {
+            4096
+        }
     } else {
-        2048
+        4096
     }
 }
 
@@ -423,7 +430,7 @@ pub fn trt_profile_bounds_from_signature(signature: &str) -> Option<TrtProfileBo
 pub fn trt_compile_max_seq(n_ctx: Option<usize>, pad_seq_len: Option<usize>) -> usize {
     let from_pad = pad_seq_len.filter(|v| *v > 0);
     if let Some(pad) = from_pad {
-        return pad.clamp(64, 4096);
+        return pad.max(64);
     }
     let from_ctx = n_ctx.filter(|v| *v > 0).unwrap_or(512);
     from_ctx.clamp(64, trt_profile_seq_cap())
@@ -747,7 +754,8 @@ mod tests {
         assert_eq!(trt_compile_max_seq(Some(131072), None), cap);
         assert_eq!(trt_compile_max_seq(Some(131072), Some(768)), 768);
         assert_eq!(trt_profile_seq_cap_for(true, 16_000.0), 512);
-        assert_eq!(trt_profile_seq_cap_for(true, 64_000.0), 2048);
-        assert_eq!(trt_profile_seq_cap_for(false, 16_000.0), 2048);
+        assert_eq!(trt_profile_seq_cap_for(true, 32_000.0), 2048);
+        assert_eq!(trt_profile_seq_cap_for(true, 64_000.0), 4096);
+        assert_eq!(trt_profile_seq_cap_for(false, 16_000.0), 4096);
     }
 }

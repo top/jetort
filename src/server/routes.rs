@@ -1,8 +1,8 @@
 use crate::engine::registry::ModelRegistry;
 use crate::server::handlers::{
     audio_transcriptions, get_openai_model, list_openai_models, live_check, memory_check,
-    model_infer, model_load, model_metadata, model_unload, openai_embeddings, ready_check, rerank,
-    system_one,
+    model_infer, model_load, model_metadata, model_unload, openai_embeddings, prometheus_metrics,
+    ready_check, rerank, system_one,
 };
 use axum::{
     extract::Request,
@@ -135,6 +135,7 @@ pub fn create_router(registry: ModelRegistry) -> Router {
         .route("/v1/health/memory", get(memory_check))
         .route("/health/memory", get(memory_check))
         .route("/v2/health/memory", get(memory_check))
+        .route("/metrics", get(prometheus_metrics))
         .route("/v2/health/live", get(live_check))
         .route("/health/live", get(live_check))
         .route("/v2/health/ready", get(ready_check))

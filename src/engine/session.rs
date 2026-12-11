@@ -630,6 +630,50 @@ pub fn inspect_or_fallback(
     }
 }
 
+struct FallbackSlot {
+    provider: String,
+    pool: crate::engine::session_pool::SessionPool,
+    last_used_ms: std::sync::atomic::AtomicU64,
+    active_uses: std::sync::atomic::AtomicUsize,
+}
+
+struct FallbackLease {
+    slot: std::sync::Arc<FallbackSlot>,
+}
+
+impl FallbackLease {
+    fn acquire(slot: std::sync::Arc<FallbackSlot>) -> Self {
+        slot.active_uses
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        slot.last_used_ms.store(
+            crate::engine::metrics::monotonic_ms(),
+            std::sync::atomic::Ordering::Release,
+        );
+        Self { slot }
+    }
+}
+
+impl Drop for FallbackLease {
+    fn drop(&mut self) {
+        self.slot.last_used_ms.store(
+            crate::engine::metrics::monotonic_ms(),
+            std::sync::atomic::Ordering::Release,
+        );
+        self.slot
+            .active_uses
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Clone a tokenizer for sequence scheduling: disable built-in padding and truncation
+/// so raw token lengths are measured accurately before applying truncation policy.
+fn build_sequence_tokenizer(tok: &Tokenizer, _n_ctx: usize) -> Tokenizer {
+    let mut cloned = tok.clone();
+    cloned.with_padding(None);
+    let _ = cloned.with_truncation(None);
+    cloned
+}
+
 pub struct OneShotSession {
     pub name: String,
     pub aliases: Vec<String>,
@@ -655,9 +699,17 @@ pub struct OneShotSession {
     /// Bounds of the loaded TensorRT engine profile (None when not on TensorRT).
     pub trt_profile: Option<TrtProfileBounds>,
     /// Lazily created next-backend pool (CUDA then CPU) for over-profile shapes.
-    fallback_pool: Mutex<Option<(String, crate::engine::session_pool::SessionPool)>>,
+    fallback: Mutex<Option<std::sync::Arc<FallbackSlot>>>,
     /// Serializes lazy fallback session creation so concurrent requests don't double-build.
     fallback_init_lock: Mutex<()>,
+    /// Tokenizer clone used by the scheduler: no padding, truncation at `n_ctx`.
+    seq_tokenizer: Option<Tokenizer>,
+    /// Reranker prompt layout, resolved once at load time.
+    rerank_chat_template: bool,
+    /// Learned activation ceilings per backend (see `batch_plan::AdaptiveCostLimit`).
+    primary_cost: crate::engine::batch_plan::AdaptiveCostLimit,
+    fallback_cost: crate::engine::batch_plan::AdaptiveCostLimit,
+    pub metrics: crate::engine::metrics::ModelMetrics,
     pub decision_temperatures: Option<DecisionTemperatures>,
     pub openjev: Option<OpenJevCalibration>,
     pub d1_calibration: Option<D1Calibration>,
@@ -943,6 +995,15 @@ impl OneShotSession {
                     }
                 });
 
+                let cache_dir_for_manifest = trt_cache_dir(config);
+                // Capture the profiles that TensorRT is actually compiling/loading BEFORE commit_from_file
+                // writes a new `.engine` file to disk (otherwise `has_cached_trt_engine` becomes true
+                // before the manifest exists and falls back to the legacy 512 default).
+                let applied_before_commit = applied_trt_profiles(
+                    config,
+                    &cache_dir_for_manifest,
+                    Some(&effective_model_path),
+                );
                 let commit_result = configured_builder.commit_from_file(&effective_model_path);
 
                 // Stop telemetry thread
@@ -963,20 +1024,17 @@ impl OneShotSession {
                             .canonical_name()
                             .to_string();
                         active_precision = Some(target_precision.to_string());
-                        let cache_dir = trt_cache_dir(config);
-                        let applied =
-                            applied_trt_profiles(config, &cache_dir, Some(&effective_model_path));
                         let profile_sig = trt_profile_signature_from_shapes(
-                            &applied.min_shapes,
-                            &applied.opt_shapes,
-                            &applied.max_shapes,
+                            &applied_before_commit.min_shapes,
+                            &applied_before_commit.opt_shapes,
+                            &applied_before_commit.max_shapes,
                         );
                         if let Some(manifest) = current_trt_manifest(
                             &effective_model_path,
                             &target_precision.to_string(),
                             &profile_sig,
                         ) {
-                            if let Err(err) = write_trt_manifest(&cache_dir, &manifest) {
+                            if let Err(err) = write_trt_manifest(&cache_dir_for_manifest, &manifest) {
                                 warn!(
                                     model = %config.name,
                                     error = %err,
@@ -1025,6 +1083,11 @@ impl OneShotSession {
                                         continue;
                                     }
                                 };
+                            let retry_applied = applied_trt_profiles(
+                                config,
+                                &cache_dir,
+                                Some(&effective_model_path),
+                            );
                             match retry_builder.commit_from_file(&effective_model_path) {
                                 Ok(sess) => {
                                     info!(
@@ -1039,15 +1102,10 @@ impl OneShotSession {
                                         .to_string();
                                     active_precision = Some(target_precision.to_string());
                                     if let Some(manifest) = {
-                                        let applied = applied_trt_profiles(
-                                            config,
-                                            &cache_dir,
-                                            Some(&effective_model_path),
-                                        );
                                         let profile_sig = trt_profile_signature_from_shapes(
-                                            &applied.min_shapes,
-                                            &applied.opt_shapes,
-                                            &applied.max_shapes,
+                                            &retry_applied.min_shapes,
+                                            &retry_applied.opt_shapes,
+                                            &retry_applied.max_shapes,
                                         );
                                         current_trt_manifest(
                                             &effective_model_path,
@@ -1121,6 +1179,12 @@ impl OneShotSession {
                                         continue;
                                     }
                                 };
+                            let recompile_cache_dir = trt_cache_dir(config);
+                            let recompile_applied = applied_trt_profiles(
+                                config,
+                                &recompile_cache_dir,
+                                Some(&effective_model_path),
+                            );
                             match retry_builder.commit_from_file(&effective_model_path) {
                                 Ok(sess) => {
                                     info!(
@@ -1135,16 +1199,10 @@ impl OneShotSession {
                                         .to_string();
                                     active_precision = Some(target_precision.to_string());
                                     if let Some(manifest) = {
-                                        let cache_dir = trt_cache_dir(config);
-                                        let applied = applied_trt_profiles(
-                                            config,
-                                            &cache_dir,
-                                            Some(&effective_model_path),
-                                        );
                                         let profile_sig = trt_profile_signature_from_shapes(
-                                            &applied.min_shapes,
-                                            &applied.opt_shapes,
-                                            &applied.max_shapes,
+                                            &recompile_applied.min_shapes,
+                                            &recompile_applied.opt_shapes,
+                                            &recompile_applied.max_shapes,
                                         );
                                         current_trt_manifest(
                                             &effective_model_path,
@@ -1152,8 +1210,7 @@ impl OneShotSession {
                                             &profile_sig,
                                         )
                                     } {
-                                        let _ =
-                                            write_trt_manifest(&trt_cache_dir(config), &manifest);
+                                        let _ = write_trt_manifest(&recompile_cache_dir, &manifest);
                                     }
                                     break;
                                 }
@@ -1574,6 +1631,19 @@ impl OneShotSession {
         );
 
         let semaphore_permits = config.effective_concurrency();
+        let seq_tokenizer = tokenizer
+            .as_ref()
+            .map(|tok| build_sequence_tokenizer(tok, n_ctx));
+        let rerank_chat_template = config.name.to_lowercase().contains("qwen")
+            || config.path.as_ref().is_some_and(|p| {
+                let dir = std::path::Path::new(p);
+                let dir = if dir.is_file() {
+                    dir.parent().unwrap_or(dir)
+                } else {
+                    dir
+                };
+                dir.join("chat_template.jinja").exists()
+            });
         let inference_semaphore =
             std::sync::Arc::new(tokio::sync::Semaphore::new(semaphore_permits));
 
@@ -1612,8 +1682,13 @@ impl OneShotSession {
             effective_onnx_path: effective_model_path,
             model_config: config.clone(),
             trt_profile,
-            fallback_pool: Mutex::new(None),
+            fallback: Mutex::new(None),
             fallback_init_lock: Mutex::new(()),
+            seq_tokenizer,
+            rerank_chat_template,
+            primary_cost: Default::default(),
+            fallback_cost: Default::default(),
+            metrics: Default::default(),
             decision_temperatures,
             openjev,
             d1_calibration,
@@ -1631,22 +1706,20 @@ impl OneShotSession {
     }
 
     /// Lazily build the next backend after TensorRT (CUDA then CPU) for over-profile shapes.
-    fn ensure_fallback_pool(
-        &self,
-    ) -> Result<(String, crate::engine::session_pool::SessionPool), AppError> {
+    fn acquire_fallback_lease(&self) -> Result<FallbackLease, AppError> {
         {
-            let guard = self.fallback_pool.lock();
-            if let Some((name, pool)) = guard.as_ref() {
-                return Ok((name.clone(), pool.clone()));
+            let guard = self.fallback.lock();
+            if let Some(slot) = guard.as_ref() {
+                return Ok(FallbackLease::acquire(std::sync::Arc::clone(slot)));
             }
         }
         // Hold init lock across the slow builder/commit so concurrent over-profile requests wait
         // and share one fallback session instead of racing to allocate duplicate GPU sessions.
         let _init_guard = self.fallback_init_lock.lock();
         {
-            let guard = self.fallback_pool.lock();
-            if let Some((name, pool)) = guard.as_ref() {
-                return Ok((name.clone(), pool.clone()));
+            let guard = self.fallback.lock();
+            if let Some(slot) = guard.as_ref() {
+                return Ok(FallbackLease::acquire(std::sync::Arc::clone(slot)));
             }
         }
         let plan = provider_chain::selection_plan(&self.model_config.providers);
@@ -1684,13 +1757,26 @@ impl OneShotSession {
                             format!("{}-fallback-{}", self.name, name),
                             vec![sess],
                         );
-                        *self.fallback_pool.lock() = Some((name.clone(), pool.clone()));
+                        let slot = std::sync::Arc::new(FallbackSlot {
+                            provider: name.clone(),
+                            pool,
+                            last_used_ms: std::sync::atomic::AtomicU64::new(
+                                crate::engine::metrics::monotonic_ms(),
+                            ),
+                            active_uses: std::sync::atomic::AtomicUsize::new(0),
+                        });
+                        let lease = FallbackLease::acquire(std::sync::Arc::clone(&slot));
+                        *self.fallback.lock() = Some(slot);
+                        crate::engine::metrics::ModelMetrics::add(
+                            &self.metrics.fallback_created,
+                            1,
+                        );
                         info!(
                             model = %self.name,
                             fallback = %name,
                             "Created request-time fallback session pool for over-profile shapes"
                         );
-                        return Ok((name, pool));
+                        return Ok(lease);
                     }
                     Err(e) => {
                         last_err = format!("{name}: {e}");
@@ -1706,6 +1792,380 @@ impl OneShotSession {
             "Failed to create TensorRT shape-fallback session for '{}': {last_err}",
             self.name
         )))
+    }
+
+    fn reset_fallback_pool(&self) {
+        let dropped = self.fallback.lock().take();
+        if dropped.is_some() {
+            crate::engine::metrics::ModelMetrics::add(&self.metrics.fallback_released, 1);
+            drop(dropped);
+            crate::engine::memory::trim_allocator_heap();
+        }
+    }
+
+    /// Release the idle fallback session if it has no active users and either `force` is true
+    /// or its idle duration reached `fallback_idle_secs` (or `override_idle_ms`).
+    pub fn evict_idle_fallback(&self, override_idle_ms: Option<u64>, force: bool) -> bool {
+        let idle_limit_ms = override_idle_ms
+            .unwrap_or_else(|| self.model_config.fallback_idle_secs.saturating_mul(1000));
+        if !force && idle_limit_ms == 0 {
+            return false;
+        }
+        let mut guard = self.fallback.lock();
+        let should_evict = match guard.as_ref() {
+            Some(slot) => {
+                let active = slot.active_uses.load(std::sync::atomic::Ordering::Acquire);
+                if active > 0 {
+                    false
+                } else if force {
+                    true
+                } else {
+                    let last = slot.last_used_ms.load(std::sync::atomic::Ordering::Acquire);
+                    crate::engine::metrics::monotonic_ms().saturating_sub(last) >= idle_limit_ms
+                }
+            }
+            None => false,
+        };
+        if !should_evict {
+            return false;
+        }
+        let dropped = guard.take();
+        drop(guard);
+        if let Some(slot) = dropped {
+            let fb_provider = slot.provider.clone();
+            drop(slot);
+            crate::engine::metrics::ModelMetrics::add(&self.metrics.fallback_released, 1);
+            crate::engine::memory::trim_allocator_heap();
+            info!(
+                model = %self.name,
+                fallback = %fb_provider,
+                forced = force,
+                "Released idle fallback session pool"
+            );
+            return true;
+        }
+        false
+    }
+
+    pub fn fallback_active_provider(&self) -> Option<String> {
+        self.fallback.lock().as_ref().map(|s| s.provider.clone())
+    }
+
+    pub fn metrics_snapshot(&self) -> crate::engine::metrics::MetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
+    fn is_arena_oom_error(err: &AppError) -> bool {
+        let msg = err.to_string();
+        msg.contains("BFCArena::AllocateRawInternal")
+            || msg.contains("Available memory of")
+            || msg.contains("CUDA_ERROR_OUT_OF_MEMORY")
+            || msg.contains("out of memory")
+    }
+
+    fn resolve_chunk_route(
+        &self,
+        chunk_len: usize,
+        max_seq_in_chunk: usize,
+    ) -> Result<
+        (
+            String,
+            crate::engine::session_pool::SessionPool,
+            Option<TrtProfileBounds>,
+            Option<FallbackLease>,
+        ),
+        AppError,
+    > {
+        if provider_chain::is_tensorrt_name(&self.active_provider) {
+            if let Some(profile) = self.trt_profile {
+                match provider_chain::plan_shape_route(
+                    chunk_len.max(1),
+                    max_seq_in_chunk.max(1),
+                    &profile,
+                ) {
+                    ShapeRoute::TensorRt { .. } => Ok((
+                        self.active_provider.clone(),
+                        self.pool.clone(),
+                        Some(profile),
+                        None,
+                    )),
+                    ShapeRoute::Fallback {
+                        reason,
+                        actual_batch,
+                        actual_seq,
+                    } => {
+                        let lease = self.acquire_fallback_lease()?;
+                        let fb_name = lease.slot.provider.clone();
+                        let fb_pool = lease.slot.pool.clone();
+                        let line = provider_chain::shape_fallback_warning(
+                            &fb_name,
+                            &format!(
+                                "actual=[{actual_batch},{actual_seq}] profile={} ({reason})",
+                                profile.range_label()
+                            ),
+                        );
+                        warn!(
+                            model = %self.name,
+                            target_backend = %fb_name,
+                            actual_batch,
+                            actual_seq,
+                            profile = %profile.range_label(),
+                            "{line}"
+                        );
+                        Ok((fb_name, fb_pool, None, Some(lease)))
+                    }
+                }
+            } else {
+                Ok((
+                    self.active_provider.clone(),
+                    self.pool.clone(),
+                    None,
+                    None,
+                ))
+            }
+        } else {
+            Ok((
+                self.active_provider.clone(),
+                self.pool.clone(),
+                self.trt_profile,
+                None,
+            ))
+        }
+    }
+
+    fn run_chunk_adaptive<T, F>(
+        &self,
+        chunk: &[&tokenizers::Encoding],
+        out: &mut Vec<T>,
+        run_single_chunk: &F,
+        used_backend: &mut String,
+        allow_singleton_retry: bool,
+    ) -> Result<(), AppError>
+    where
+        F: Fn(
+            &[&tokenizers::Encoding],
+            &str,
+            &crate::engine::session_pool::SessionPool,
+            Option<&TrtProfileBounds>,
+            &mut Vec<T>,
+        ) -> Result<(), AppError>,
+    {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let dynamic_cap = self.effective_max_seq_len();
+        let max_seq_in_chunk = chunk
+            .iter()
+            .map(|e| e.get_ids().len().min(dynamic_cap))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let (provider, pool, profile, fallback_lease) =
+            self.resolve_chunk_route(chunk.len(), max_seq_in_chunk)?;
+        let is_fallback = fallback_lease.is_some();
+        *used_backend = provider.clone();
+
+        if is_fallback {
+            crate::engine::metrics::ModelMetrics::add(&self.metrics.fallback_chunks, 1);
+        } else {
+            crate::engine::metrics::ModelMetrics::add(&self.metrics.primary_chunks, 1);
+        }
+
+        let aligned = max_seq_in_chunk.div_ceil(8) * 8;
+        let padded = provider_chain::resolve_seq_pad(
+            self.pad_seq_len,
+            &provider,
+            aligned,
+            self.n_ctx,
+            dynamic_cap,
+            profile.as_ref(),
+        );
+        let cost = crate::engine::batch_plan::attention_cost(chunk.len(), padded);
+        let cost_limit = if is_fallback {
+            &self.fallback_cost
+        } else {
+            &self.primary_cost
+        };
+
+        let result = run_single_chunk(chunk, &provider, &pool, profile.as_ref(), out);
+        drop(fallback_lease);
+
+        match result {
+            Ok(()) => {
+                cost_limit.on_success(cost);
+                Ok(())
+            }
+            Err(err) if Self::is_arena_oom_error(&err) => {
+                crate::engine::metrics::ModelMetrics::add(&self.metrics.oom_events, 1);
+                let new_limit = cost_limit.on_oom(cost);
+                if is_fallback {
+                    warn!(
+                        model = %self.name,
+                        batch = chunk.len(),
+                        max_seq = max_seq_in_chunk,
+                        new_cost_limit = new_limit,
+                        "Arena OOM on fallback session; resetting fallback pool"
+                    );
+                    self.reset_fallback_pool();
+                }
+                if chunk.len() > 1 {
+                    crate::engine::metrics::ModelMetrics::add(&self.metrics.oom_splits, 1);
+                    let mid = chunk.len() / 2;
+                    warn!(
+                        model = %self.name,
+                        batch = chunk.len(),
+                        split = mid,
+                        "Splitting batch after arena OOM and retrying"
+                    );
+                    self.run_chunk_adaptive(
+                        &chunk[..mid],
+                        out,
+                        run_single_chunk,
+                        used_backend,
+                        true,
+                    )?;
+                    self.run_chunk_adaptive(
+                        &chunk[mid..],
+                        out,
+                        run_single_chunk,
+                        used_backend,
+                        true,
+                    )?;
+                    Ok(())
+                } else if is_fallback && allow_singleton_retry {
+                    crate::engine::metrics::ModelMetrics::add(&self.metrics.oom_retries, 1);
+                    warn!(
+                        model = %self.name,
+                        max_seq = max_seq_in_chunk,
+                        "Retrying singleton chunk on a freshly rebuilt fallback session"
+                    );
+                    self.run_chunk_adaptive(chunk, out, run_single_chunk, used_backend, false)
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn execute_encoding_chunks<T, F>(
+        &self,
+        all_encodings: &[tokenizers::Encoding],
+        run_single_chunk: F,
+    ) -> Result<(Vec<T>, String), AppError>
+    where
+        F: Fn(
+            &[&tokenizers::Encoding],
+            &str,
+            &crate::engine::session_pool::SessionPool,
+            Option<&TrtProfileBounds>,
+            &mut Vec<T>,
+        ) -> Result<(), AppError>,
+    {
+        if all_encodings.is_empty() {
+            return Ok((Vec::new(), self.active_provider.clone()));
+        }
+
+        let max_batch_limit = self.max_batch_size.max(1);
+        let is_trt = provider_chain::is_tensorrt_name(&self.active_provider);
+        let primary_max_seq = if is_trt {
+            self.trt_profile.map(|p| p.max_seq)
+        } else {
+            None
+        };
+        let primary_max_batch = self
+            .trt_profile
+            .map(|p| p.max_batch.max(1).min(max_batch_limit))
+            .unwrap_or(max_batch_limit);
+        let dynamic_cap = self.n_ctx.max(8);
+
+        let lengths: Vec<usize> = all_encodings
+            .iter()
+            .map(|e| e.get_ids().len().min(dynamic_cap).max(1))
+            .collect();
+
+        let padded_len = |len: usize, on_primary: bool| -> usize {
+            let aligned = len.div_ceil(8) * 8;
+            let provider = if on_primary {
+                self.active_provider.as_str()
+            } else {
+                "CUDA"
+            };
+            let profile = if on_primary {
+                self.trt_profile.as_ref()
+            } else {
+                None
+            };
+            provider_chain::resolve_seq_pad(
+                self.pad_seq_len,
+                provider,
+                aligned,
+                self.n_ctx,
+                dynamic_cap,
+                profile,
+            )
+        };
+
+        let limits = crate::engine::batch_plan::PlanLimits {
+            primary_max_seq,
+            primary_max_batch,
+            fallback_max_batch: max_batch_limit,
+            primary_cost_limit: self.primary_cost.get(),
+            fallback_cost_limit: self.fallback_cost.get(),
+            padded_len: &padded_len,
+        };
+
+        let planned = crate::engine::batch_plan::plan_chunks(&lengths, &limits);
+        let mut slots: Vec<Option<T>> = (0..all_encodings.len()).map(|_| None).collect();
+        let mut used_backend = self.active_provider.clone();
+        let mut saw_fallback = false;
+
+        for plan in planned {
+            let chunk: Vec<&tokenizers::Encoding> =
+                plan.indices.iter().map(|&idx| &all_encodings[idx]).collect();
+            let mut chunk_out = Vec::with_capacity(chunk.len());
+            self.run_chunk_adaptive(
+                &chunk,
+                &mut chunk_out,
+                &run_single_chunk,
+                &mut used_backend,
+                true,
+            )?;
+            if !plan.on_primary {
+                saw_fallback = true;
+            }
+            if chunk_out.len() != plan.indices.len() {
+                return Err(AppError::Inference(format!(
+                    "Model '{}' returned {} outputs for a chunk of {} items",
+                    self.name,
+                    chunk_out.len(),
+                    plan.indices.len()
+                )));
+            }
+            for (orig_idx, item) in plan.indices.into_iter().zip(chunk_out) {
+                slots[orig_idx] = Some(item);
+            }
+        }
+
+        let ordered: Vec<T> = slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                v.ok_or_else(|| {
+                    AppError::Inference(format!(
+                        "Model '{}' missing output for item {}",
+                        self.name, i
+                    ))
+                })
+            })
+            .collect::<Result<Vec<T>, _>>()?;
+
+        let reported_backend = if saw_fallback && is_trt {
+            used_backend
+        } else {
+            used_backend
+        };
+        Ok((ordered, reported_backend))
     }
 
     pub fn infer_raw(
@@ -1738,28 +2198,36 @@ impl OneShotSession {
             .filter(|&t| self.outputs_metadata.iter().any(|m| m.name == t))
             .collect();
 
-        let run_options_selected = if !matching_targets.is_empty() {
-            let run_options = ort::session::RunOptions::new().map_err(|e| {
-                AppError::Inference(format!("Failed to create RunOptions: {}", e))
-            })?;
+        let mut run_options = ort::session::RunOptions::new().map_err(|e| {
+            AppError::Inference(format!("Failed to create RunOptions: {}", e))
+        })?;
+        // Release temporary BFCArena allocations back to CUDA/OS after each forward pass.
+        let _ = run_options.set("memory.enable_memory_arena_shrinkage", "cpu:0;gpu:0");
+
+        let (run_options_selected, run_options_plain) = if !matching_targets.is_empty() {
             let mut selector = ort::session::OutputSelector::no_default();
             for t in matching_targets {
                 selector = selector.with(t);
             }
-            Some(run_options.with_outputs(selector))
+            (Some(run_options.with_outputs(selector)), None)
         } else {
-            None
+            (None, Some(run_options))
         };
 
-        let mut outputs = match run_options_selected.as_ref() {
-            Some(opts) => lock.run_with_options(inputs, opts),
-            None => lock.run(inputs),
+        let mut outputs = match (run_options_selected.as_ref(), run_options_plain.as_ref()) {
+            (Some(opts), _) => lock.run_with_options(inputs, opts),
+            (_, Some(opts)) => lock.run_with_options(inputs, opts),
+            (None, None) => unreachable!(),
         }
         .map_err(|e| {
-            AppError::Inference(format!(
+            let err = AppError::Inference(format!(
                 "Forward execution failed on model '{}': {}",
                 self.name, e
-            ))
+            ));
+            if Self::is_arena_oom_error(&err) {
+                self.reset_fallback_pool();
+            }
+            err
         })?;
 
         let mut result = HashMap::new();
@@ -2039,123 +2507,116 @@ impl OneShotSession {
         Ok(input_map)
     }
 
-    /// Returns `(embeddings, prompt_tokens, backend_that_ran)`.
-    pub fn embed_texts(
-        &self,
-        texts: Vec<String>,
-    ) -> Result<(Vec<Vec<f32>>, usize, String), AppError> {
-        let tokenizer = self.tokenizer.as_ref().ok_or_else(|| {
-            AppError::Tokenizer(format!(
-                "Model '{}' does not have a configured tokenizer for embedding",
-                self.name
-            ))
-        })?;
+    /// Effective per-item sequence cap (honoring explicit `pad_seq_len` or `n_ctx`).
+    pub fn effective_max_seq_len(&self) -> usize {
+        self.pad_seq_len
+            .map(|p| p.min(self.n_ctx.max(8)))
+            .unwrap_or(self.n_ctx)
+            .max(8)
+    }
 
-        if texts.is_empty() {
-            return Ok((vec![], 0, self.active_provider.clone()));
+    /// Enforce truncation policy on raw tokenized encodings.
+    /// Returns `(executed_tokens, truncated_item_count)` or `Err(AppError::InvalidInput)`
+    /// when `truncate` is false and any item exceeds `effective_max_seq_len()`.
+    pub fn apply_truncation_policy(
+        &self,
+        encodings: &[tokenizers::Encoding],
+        truncate: Option<bool>,
+    ) -> Result<(usize, usize), AppError> {
+        let should_truncate = truncate.unwrap_or(self.model_config.truncate);
+        let max_len = self.effective_max_seq_len();
+        let mut executed_tokens = 0usize;
+        let mut truncated_items = 0usize;
+
+        for (idx, enc) in encodings.iter().enumerate() {
+            let raw_len = enc.get_ids().len();
+            if raw_len > max_len {
+                if !should_truncate {
+                    crate::engine::metrics::ModelMetrics::add(&self.metrics.rejected_too_long, 1);
+                    return Err(AppError::InvalidInput(format!(
+                        "Input item {} has {} tokens, exceeding model '{}' context limit of {} (set truncate=true to truncate)",
+                        idx, raw_len, self.name, max_len
+                    )));
+                }
+                truncated_items += 1;
+                executed_tokens += max_len;
+            } else {
+                executed_tokens += raw_len;
+            }
         }
 
-        let all_encodings = tokenizer
+        if truncated_items > 0 {
+            crate::engine::metrics::ModelMetrics::add(
+                &self.metrics.truncated_items,
+                truncated_items as u64,
+            );
+        }
+        Ok((executed_tokens, truncated_items))
+    }
+
+    pub fn tokenize_embed_texts(
+        &self,
+        texts: Vec<String>,
+        truncate: Option<bool>,
+    ) -> Result<(Vec<tokenizers::Encoding>, usize, usize), AppError> {
+        let tokenizer = self
+            .seq_tokenizer
+            .as_ref()
+            .or(self.tokenizer.as_ref())
+            .ok_or_else(|| {
+                AppError::Tokenizer(format!(
+                    "Model '{}' does not have a configured tokenizer for embedding",
+                    self.name
+                ))
+            })?;
+        if texts.is_empty() {
+            return Ok((vec![], 0, 0));
+        }
+        let encodings = tokenizer
             .encode_batch(texts, true)
             .map_err(|e| AppError::Tokenizer(format!("Tokenization error: {}", e)))?;
+        let (executed_tokens, truncated_items) =
+            self.apply_truncation_policy(&encodings, truncate)?;
+        Ok((encodings, executed_tokens, truncated_items))
+    }
 
-        let total_prompt_tokens: usize = all_encodings.iter().map(|e| e.get_ids().len()).sum();
-        let max_seq_raw = all_encodings
+    pub fn embed_encodings(
+        &self,
+        all_encodings: &[tokenizers::Encoding],
+    ) -> Result<(Vec<Vec<f32>>, String), AppError> {
+        if all_encodings.is_empty() {
+            return Ok((vec![], self.active_provider.clone()));
+        }
+        crate::engine::metrics::ModelMetrics::add(&self.metrics.items, all_encodings.len() as u64);
+        let dynamic_cap = self.effective_max_seq_len();
+        let executed_tokens: usize = all_encodings
             .iter()
-            .map(|e| e.get_ids().len())
-            .max()
-            .unwrap_or(1);
-        let max_batch_limit = self.max_batch_size.max(1);
-        let max_tile_bytes: usize = 32 * 1024 * 1024;
+            .map(|e| e.get_ids().len().min(dynamic_cap))
+            .sum();
+        crate::engine::metrics::ModelMetrics::add(&self.metrics.tokens, executed_tokens as u64);
 
-        // One place decides TensorRT vs next backend from the loaded profile bounds.
-        let (run_provider, run_pool, microbatch_cap, profile_ref): (
-            String,
-            crate::engine::session_pool::SessionPool,
-            usize,
-            Option<TrtProfileBounds>,
-        ) = if provider_chain::is_tensorrt_name(&self.active_provider) {
-            if let Some(profile) = self.trt_profile {
-                match provider_chain::plan_shape_route(
-                    all_encodings.len().min(max_batch_limit).max(1),
-                    max_seq_raw.max(1),
-                    &profile,
-                ) {
-                    ShapeRoute::TensorRt { microbatch, .. } => (
-                        self.active_provider.clone(),
-                        self.pool.clone(),
-                        microbatch,
-                        Some(profile),
-                    ),
-                    ShapeRoute::Fallback {
-                        reason,
-                        actual_batch,
-                        actual_seq,
-                    } => {
-                        let (fb_name, fb_pool) = self.ensure_fallback_pool()?;
-                        let line = provider_chain::shape_fallback_warning(
-                            &fb_name,
-                            &format!(
-                                "actual=[{actual_batch},{actual_seq}] profile={} ({reason})",
-                                profile.range_label()
-                            ),
-                        );
-                        warn!(
-                            model = %self.name,
-                            target_backend = %fb_name,
-                            actual_batch,
-                            actual_seq,
-                            profile = %profile.range_label(),
-                            "{line}"
-                        );
-                        (fb_name, fb_pool, max_batch_limit, None)
-                    }
+        self.execute_encoding_chunks(
+            all_encodings,
+            |chunk, provider, pool, profile, embeddings_out| {
+                let batch_size = chunk.len();
+                if batch_size == 0 {
+                    return Ok(());
                 }
-            } else {
-                (
-                    self.active_provider.clone(),
-                    self.pool.clone(),
-                    max_batch_limit,
-                    None,
-                )
-            }
-        } else {
-            (
-                self.active_provider.clone(),
-                self.pool.clone(),
-                max_batch_limit,
-                self.trt_profile,
-            )
-        };
 
-        let mut all_embeddings = Vec::with_capacity(all_encodings.len());
-        let mut current_chunk: Vec<&tokenizers::Encoding> = Vec::new();
-        let mut current_max_len: usize = 0;
-
-        let run_chunk = |chunk: &[&tokenizers::Encoding],
-                         embeddings_out: &mut Vec<Vec<f32>>,
-                         provider: &str,
-                         pool: &crate::engine::session_pool::SessionPool,
-                         profile: Option<&TrtProfileBounds>|
-         -> Result<(), AppError> {
-            let batch_size = chunk.len();
-            if batch_size == 0 {
-                return Ok(());
-            }
-
-            let max_len_in_chunk = chunk.iter().map(|e| e.get_ids().len()).max().unwrap_or(1);
-            let aligned_len = max_len_in_chunk.div_ceil(8) * 8;
-            let max_safe_len = (((max_tile_bytes / (batch_size.max(1) * 16 * 4)) as f64).sqrt()
-                as usize)
-                .clamp(128, self.n_ctx.clamp(512, 8192));
-            let effective_seq_len = provider_chain::resolve_seq_pad(
-                self.pad_seq_len,
-                provider,
-                aligned_len,
-                self.n_ctx,
-                max_safe_len,
-                profile,
-            );
+                let max_len_in_chunk = chunk
+                    .iter()
+                    .map(|e| e.get_ids().len().min(dynamic_cap))
+                    .max()
+                    .unwrap_or(1);
+                let aligned_len = max_len_in_chunk.div_ceil(8) * 8;
+                let effective_seq_len = provider_chain::resolve_seq_pad(
+                    self.pad_seq_len,
+                    provider,
+                    aligned_len,
+                    self.n_ctx,
+                    dynamic_cap,
+                    profile,
+                );
 
             let mut input_ids = Vec::with_capacity(batch_size * effective_seq_len);
             let mut attention_mask = Vec::with_capacity(batch_size * effective_seq_len);
@@ -2288,84 +2749,57 @@ impl OneShotSession {
             }
 
             Ok(())
-        };
-
-        let batch_cap = microbatch_cap.min(max_batch_limit).max(1);
-        for enc in &all_encodings {
-            let enc_len = enc.get_ids().len();
-            let cand_len = current_chunk.len() + 1;
-            let cand_max = current_max_len.max(enc_len);
-            let aligned = cand_max.div_ceil(8) * 8;
-            let cand_seq_len = provider_chain::resolve_seq_pad(
-                self.pad_seq_len,
-                &run_provider,
-                aligned,
-                self.n_ctx,
-                512,
-                profile_ref.as_ref(),
-            );
-            let cand_est_bytes = cand_len * 16 * cand_seq_len * cand_seq_len * 4;
-
-            if !current_chunk.is_empty()
-                && (cand_len > batch_cap || cand_est_bytes > max_tile_bytes)
-            {
-                run_chunk(
-                    &current_chunk,
-                    &mut all_embeddings,
-                    &run_provider,
-                    &run_pool,
-                    profile_ref.as_ref(),
-                )?;
-                current_chunk.clear();
-                current_max_len = 0;
-            }
-
-            current_chunk.push(enc);
-            current_max_len = current_max_len.max(enc_len);
-        }
-
-        if !current_chunk.is_empty() {
-            run_chunk(
-                &current_chunk,
-                &mut all_embeddings,
-                &run_provider,
-                &run_pool,
-                profile_ref.as_ref(),
-            )?;
-        }
-
-        Ok((all_embeddings, total_prompt_tokens, run_provider))
+        })
     }
 
-    /// Returns `(scores, prompt_tokens, backend_that_ran)`.
-    pub fn rerank_documents(
+    /// Returns `(embeddings, prompt_tokens, backend_that_ran)`.
+    pub fn embed_texts(
+        &self,
+        texts: Vec<String>,
+    ) -> Result<(Vec<Vec<f32>>, usize, String), AppError> {
+        let (embeddings, tokens, backend, _) = self.embed_texts_with_options(texts, None)?;
+        Ok((embeddings, tokens, backend))
+    }
+
+    /// Returns `(embeddings, prompt_tokens, backend_that_ran, truncated_items)`.
+    pub fn embed_texts_with_options(
+        &self,
+        texts: Vec<String>,
+        truncate: Option<bool>,
+    ) -> Result<(Vec<Vec<f32>>, usize, String, usize), AppError> {
+        crate::engine::metrics::ModelMetrics::add(&self.metrics.requests, 1);
+        let (all_encodings, total_prompt_tokens, truncated_items) =
+            self.tokenize_embed_texts(texts, truncate)?;
+        let (all_embeddings, run_provider) = self.embed_encodings(&all_encodings)?;
+        Ok((
+            all_embeddings,
+            total_prompt_tokens,
+            run_provider,
+            truncated_items,
+        ))
+    }
+
+    pub fn tokenize_rerank_documents(
         &self,
         query: &str,
         documents: &[String],
-    ) -> Result<(Vec<f32>, usize, String), AppError> {
-        let tokenizer = self.tokenizer.as_ref().ok_or_else(|| {
-            AppError::Tokenizer(format!(
-                "Model '{}' does not have a configured tokenizer for reranking",
-                self.name
-            ))
-        })?;
-
+        truncate: Option<bool>,
+    ) -> Result<(Vec<tokenizers::Encoding>, usize, usize), AppError> {
+        let tokenizer = self
+            .seq_tokenizer
+            .as_ref()
+            .or(self.tokenizer.as_ref())
+            .ok_or_else(|| {
+                AppError::Tokenizer(format!(
+                    "Model '{}' does not have a configured tokenizer for reranking",
+                    self.name
+                ))
+            })?;
         if documents.is_empty() {
-            return Ok((vec![], 0, self.active_provider.clone()));
+            return Ok((vec![], 0, 0));
         }
 
-        let is_qwen_or_chat = self.name.to_lowercase().contains("qwen")
-            || self.model_config.path.as_ref().map_or(false, |p| {
-                let dir = std::path::Path::new(p);
-                let dir = if dir.is_file() {
-                    dir.parent().unwrap_or(dir)
-                } else {
-                    dir
-                };
-                dir.join("chat_template.jinja").exists()
-            });
-
-        let all_encodings = if is_qwen_or_chat {
+        let all_encodings = if self.rerank_chat_template {
             let prompts: Vec<String> = documents
                 .iter()
                 .map(|doc| {
@@ -2387,103 +2821,48 @@ impl OneShotSession {
                 .encode_batch(pairs, true)
                 .map_err(|e| AppError::Tokenizer(format!("Tokenization error in rerank: {}", e)))?
         };
+        let (executed_tokens, truncated_items) =
+            self.apply_truncation_policy(&all_encodings, truncate)?;
+        Ok((all_encodings, executed_tokens, truncated_items))
+    }
 
-        let total_prompt_tokens: usize = all_encodings.iter().map(|e| e.get_ids().len()).sum();
-        let max_seq_raw = all_encodings
+    pub fn rerank_encodings(
+        &self,
+        all_encodings: &[tokenizers::Encoding],
+    ) -> Result<(Vec<f32>, String), AppError> {
+        if all_encodings.is_empty() {
+            return Ok((vec![], self.active_provider.clone()));
+        }
+        crate::engine::metrics::ModelMetrics::add(&self.metrics.items, all_encodings.len() as u64);
+        let dynamic_cap = self.effective_max_seq_len();
+        let executed_tokens: usize = all_encodings
             .iter()
-            .map(|e| e.get_ids().len())
-            .max()
-            .unwrap_or(1);
-        let mut all_scores = Vec::with_capacity(all_encodings.len());
-        let max_batch_limit = self.max_batch_size.max(1);
-        let max_tile_bytes: usize = 32 * 1024 * 1024;
+            .map(|e| e.get_ids().len().min(dynamic_cap))
+            .sum();
+        crate::engine::metrics::ModelMetrics::add(&self.metrics.tokens, executed_tokens as u64);
 
-        let (run_provider, run_pool, microbatch_cap, profile_ref): (
-            String,
-            crate::engine::session_pool::SessionPool,
-            usize,
-            Option<TrtProfileBounds>,
-        ) = if provider_chain::is_tensorrt_name(&self.active_provider) {
-            if let Some(profile) = self.trt_profile {
-                match provider_chain::plan_shape_route(
-                    all_encodings.len().min(max_batch_limit).max(1),
-                    max_seq_raw.max(1),
-                    &profile,
-                ) {
-                    ShapeRoute::TensorRt { microbatch, .. } => (
-                        self.active_provider.clone(),
-                        self.pool.clone(),
-                        microbatch,
-                        Some(profile),
-                    ),
-                    ShapeRoute::Fallback {
-                        reason,
-                        actual_batch,
-                        actual_seq,
-                    } => {
-                        let (fb_name, fb_pool) = self.ensure_fallback_pool()?;
-                        let line = provider_chain::shape_fallback_warning(
-                            &fb_name,
-                            &format!(
-                                "actual=[{actual_batch},{actual_seq}] profile={} ({reason})",
-                                profile.range_label()
-                            ),
-                        );
-                        warn!(
-                            model = %self.name,
-                            target_backend = %fb_name,
-                            actual_batch,
-                            actual_seq,
-                            profile = %profile.range_label(),
-                            "{line}"
-                        );
-                        (fb_name, fb_pool, max_batch_limit, None)
-                    }
+        self.execute_encoding_chunks(
+            all_encodings,
+            |chunk, provider, pool, profile, scores_out| {
+                let batch_size = chunk.len();
+                if batch_size == 0 {
+                    return Ok(());
                 }
-            } else {
-                (
-                    self.active_provider.clone(),
-                    self.pool.clone(),
-                    max_batch_limit,
-                    None,
-                )
-            }
-        } else {
-            (
-                self.active_provider.clone(),
-                self.pool.clone(),
-                max_batch_limit,
-                self.trt_profile,
-            )
-        };
 
-        let mut current_chunk: Vec<&tokenizers::Encoding> = Vec::new();
-        let mut current_max_len: usize = 0;
-
-        let run_chunk = |chunk: &[&tokenizers::Encoding],
-                         scores_out: &mut Vec<f32>,
-                         provider: &str,
-                         pool: &crate::engine::session_pool::SessionPool,
-                         profile: Option<&TrtProfileBounds>|
-         -> Result<(), AppError> {
-            let batch_size = chunk.len();
-            if batch_size == 0 {
-                return Ok(());
-            }
-
-            let max_len_in_chunk = chunk.iter().map(|e| e.get_ids().len()).max().unwrap_or(1);
-            let aligned_len = max_len_in_chunk.div_ceil(8) * 8;
-            let max_safe_len = (((max_tile_bytes / (batch_size.max(1) * 16 * 4)) as f64).sqrt()
-                as usize)
-                .clamp(128, self.n_ctx.clamp(512, 8192));
-            let effective_seq_len = provider_chain::resolve_seq_pad(
-                self.pad_seq_len,
-                provider,
-                aligned_len,
-                self.n_ctx,
-                max_safe_len,
-                profile,
-            );
+                let max_len_in_chunk = chunk
+                    .iter()
+                    .map(|e| e.get_ids().len().min(dynamic_cap))
+                    .max()
+                    .unwrap_or(1);
+                let aligned_len = max_len_in_chunk.div_ceil(8) * 8;
+                let effective_seq_len = provider_chain::resolve_seq_pad(
+                    self.pad_seq_len,
+                    provider,
+                    aligned_len,
+                    self.n_ctx,
+                    dynamic_cap,
+                    profile,
+                );
 
             let mut input_ids = Vec::with_capacity(batch_size * effective_seq_len);
             let mut attention_mask = Vec::with_capacity(batch_size * effective_seq_len);
@@ -2544,53 +2923,37 @@ impl OneShotSession {
             }
 
             Ok(())
-        };
+        })
+    }
 
-        let batch_cap = microbatch_cap.min(max_batch_limit).max(1);
-        for enc in &all_encodings {
-            let enc_len = enc.get_ids().len();
-            let cand_len = current_chunk.len() + 1;
-            let cand_max = current_max_len.max(enc_len);
-            let aligned = cand_max.div_ceil(8) * 8;
-            let cand_seq_len = provider_chain::resolve_seq_pad(
-                self.pad_seq_len,
-                &run_provider,
-                aligned,
-                self.n_ctx,
-                512,
-                profile_ref.as_ref(),
-            );
-            let cand_est_bytes = cand_len * 16 * cand_seq_len * cand_seq_len * 4;
+    /// Returns `(scores, prompt_tokens, backend_that_ran)`.
+    pub fn rerank_documents(
+        &self,
+        query: &str,
+        documents: &[String],
+    ) -> Result<(Vec<f32>, usize, String), AppError> {
+        let (scores, tokens, backend, _) =
+            self.rerank_documents_with_options(query, documents, None)?;
+        Ok((scores, tokens, backend))
+    }
 
-            if !current_chunk.is_empty()
-                && (cand_len > batch_cap || cand_est_bytes > max_tile_bytes)
-            {
-                run_chunk(
-                    &current_chunk,
-                    &mut all_scores,
-                    &run_provider,
-                    &run_pool,
-                    profile_ref.as_ref(),
-                )?;
-                current_chunk.clear();
-                current_max_len = 0;
-            }
-
-            current_chunk.push(enc);
-            current_max_len = current_max_len.max(enc_len);
-        }
-
-        if !current_chunk.is_empty() {
-            run_chunk(
-                &current_chunk,
-                &mut all_scores,
-                &run_provider,
-                &run_pool,
-                profile_ref.as_ref(),
-            )?;
-        }
-
-        Ok((all_scores, total_prompt_tokens, run_provider))
+    /// Returns `(scores, prompt_tokens, backend_that_ran, truncated_items)`.
+    pub fn rerank_documents_with_options(
+        &self,
+        query: &str,
+        documents: &[String],
+        truncate: Option<bool>,
+    ) -> Result<(Vec<f32>, usize, String, usize), AppError> {
+        crate::engine::metrics::ModelMetrics::add(&self.metrics.requests, 1);
+        let (all_encodings, total_prompt_tokens, truncated_items) =
+            self.tokenize_rerank_documents(query, documents, truncate)?;
+        let (all_scores, run_provider) = self.rerank_encodings(&all_encodings)?;
+        Ok((
+            all_scores,
+            total_prompt_tokens,
+            run_provider,
+            truncated_items,
+        ))
     }
 
     pub fn supports_system_one(&self) -> bool {
@@ -2832,31 +3195,23 @@ impl OneShotSession {
                 );
             }
 
-            let run_pool = if let Some(profile) = self.trt_profile.as_ref() {
-                match provider_chain::plan_shape_route(1, seq_len.max(1), profile) {
-                    provider_chain::ShapeRoute::TensorRt { .. } => self.pool.clone(),
-                    provider_chain::ShapeRoute::Fallback {
-                        reason,
-                        actual_batch,
-                        actual_seq,
-                    } => {
-                        let (fb_name, fb_pool) = self.ensure_fallback_pool()?;
-                        warn!(
-                            model = %self.name,
-                            target_backend = %fb_name,
-                            actual_batch,
-                            actual_seq,
-                            profile = %profile.range_label(),
-                            "d1 request fell back to {fb_name} ({reason})"
-                        );
-                        fb_pool
-                    }
-                }
-            } else {
-                self.pool.clone()
-            };
+            let (_, run_pool, _, fallback_lease) =
+                self.resolve_chunk_route(1, seq_len.max(1))?;
+            let is_fallback = fallback_lease.is_some();
 
-            let outputs = self.infer_raw_on_pool(&run_pool, inputs, Some(&[output_name]))?;
+            let outputs = match self.infer_raw_on_pool(&run_pool, inputs, Some(&[output_name])) {
+                Ok(out) => {
+                    drop(fallback_lease);
+                    out
+                }
+                Err(err) => {
+                    drop(fallback_lease);
+                    if is_fallback && Self::is_arena_oom_error(&err) {
+                        self.reset_fallback_pool();
+                    }
+                    return Err(err);
+                }
+            };
             let output = outputs
                 .get(output_name)
                 .or_else(|| outputs.values().next())
@@ -3388,9 +3743,19 @@ fn load_vocab_json(path: &std::path::Path) -> Option<HashMap<u32, String>> {
     None
 }
 
+struct EncodingBatchJob {
+    encodings: Vec<tokenizers::Encoding>,
+}
+
 /// Single-pass non-autoregressive ONNX session.
 pub struct ModelEngine {
     session: std::sync::Arc<OneShotSession>,
+    embed_batcher: std::sync::OnceLock<
+        crate::engine::batcher::Batcher<EncodingBatchJob, (Vec<Vec<f32>>, String)>,
+    >,
+    rerank_batcher: std::sync::OnceLock<
+        crate::engine::batcher::Batcher<EncodingBatchJob, (Vec<f32>, String)>,
+    >,
 }
 
 /// Backward-compatible alias for ModelSession
@@ -3418,6 +3783,8 @@ impl ModelEngine {
         )?;
         Ok(ModelEngine {
             session: std::sync::Arc::new(oneshot),
+            embed_batcher: std::sync::OnceLock::new(),
+            rerank_batcher: std::sync::OnceLock::new(),
         })
     }
 
@@ -3585,6 +3952,162 @@ impl ModelEngine {
         self.session.infer_raw_with_targets(inputs, target_outputs)
     }
 
+    pub fn evict_idle_fallback(&self, override_idle_ms: Option<u64>, force: bool) -> bool {
+        self.session.evict_idle_fallback(override_idle_ms, force)
+    }
+
+    pub fn fallback_active_provider(&self) -> Option<String> {
+        self.session.fallback_active_provider()
+    }
+
+    pub fn metrics_snapshot(&self) -> crate::engine::metrics::MetricsSnapshot {
+        self.session.metrics_snapshot()
+    }
+
+    fn batcher_config(&self) -> crate::engine::batcher::BatcherConfig {
+        let max_batch = self
+            .session
+            .trt_profile
+            .map(|p| p.max_batch.max(1).min(self.session.max_batch_size.max(1)))
+            .unwrap_or_else(|| self.session.max_batch_size.max(1));
+        crate::engine::batcher::BatcherConfig {
+            max_weight: max_batch.max(1),
+            window: std::time::Duration::from_millis(self.session.model_config.batch_window_ms),
+            concurrency: self.session.model_config.effective_concurrency(),
+            queue_capacity: 1024,
+        }
+    }
+
+    fn get_embed_batcher(
+        &self,
+    ) -> &crate::engine::batcher::Batcher<EncodingBatchJob, (Vec<Vec<f32>>, String)> {
+        self.embed_batcher.get_or_init(|| {
+            let session = std::sync::Arc::clone(&self.session);
+            let cfg = self.batcher_config();
+            let name = format!("{}-embed", session.name);
+            crate::engine::batcher::Batcher::spawn(name, cfg, move |jobs: Vec<EncodingBatchJob>| {
+                let session = std::sync::Arc::clone(&session);
+                async move {
+                    let job_count = jobs.len();
+                    crate::engine::metrics::ModelMetrics::add(&session.metrics.dispatches, 1);
+                    if job_count > 1 {
+                        crate::engine::metrics::ModelMetrics::add(
+                            &session.metrics.coalesced_requests,
+                            job_count as u64,
+                        );
+                    }
+                    let counts: Vec<usize> = jobs.iter().map(|j| j.encodings.len()).collect();
+                    let flat: Vec<tokenizers::Encoding> =
+                        jobs.into_iter().flat_map(|j| j.encodings).collect();
+                    let res = tokio::task::spawn_blocking(move || session.embed_encodings(&flat))
+                        .await
+                        .map_err(|e| AppError::Internal(format!("Embedding task join error: {e}")))
+                        .and_then(|r| r);
+                    match res {
+                        Ok((all_embeddings, backend)) => {
+                            let mut iter = all_embeddings.into_iter();
+                            counts
+                                .into_iter()
+                                .map(|n| Ok((iter.by_ref().take(n).collect(), backend.clone())))
+                                .collect()
+                        }
+                        Err(err) => (0..job_count).map(|_| Err(err.duplicate())).collect(),
+                    }
+                }
+            })
+        })
+    }
+
+    fn get_rerank_batcher(
+        &self,
+    ) -> &crate::engine::batcher::Batcher<EncodingBatchJob, (Vec<f32>, String)> {
+        self.rerank_batcher.get_or_init(|| {
+            let session = std::sync::Arc::clone(&self.session);
+            let cfg = self.batcher_config();
+            let name = format!("{}-rerank", session.name);
+            crate::engine::batcher::Batcher::spawn(name, cfg, move |jobs: Vec<EncodingBatchJob>| {
+                let session = std::sync::Arc::clone(&session);
+                async move {
+                    let job_count = jobs.len();
+                    crate::engine::metrics::ModelMetrics::add(&session.metrics.dispatches, 1);
+                    if job_count > 1 {
+                        crate::engine::metrics::ModelMetrics::add(
+                            &session.metrics.coalesced_requests,
+                            job_count as u64,
+                        );
+                    }
+                    let counts: Vec<usize> = jobs.iter().map(|j| j.encodings.len()).collect();
+                    let flat: Vec<tokenizers::Encoding> =
+                        jobs.into_iter().flat_map(|j| j.encodings).collect();
+                    let res = tokio::task::spawn_blocking(move || session.rerank_encodings(&flat))
+                        .await
+                        .map_err(|e| AppError::Internal(format!("Rerank task join error: {e}")))
+                        .and_then(|r| r);
+                    match res {
+                        Ok((all_scores, backend)) => {
+                            let mut iter = all_scores.into_iter();
+                            counts
+                                .into_iter()
+                                .map(|n| Ok((iter.by_ref().take(n).collect(), backend.clone())))
+                                .collect()
+                        }
+                        Err(err) => (0..job_count).map(|_| Err(err.duplicate())).collect(),
+                    }
+                }
+            })
+        })
+    }
+
+    /// Async, cross-request batched embedding inference.
+    /// Returns `(embeddings, prompt_tokens, backend_that_ran, truncated_items)`.
+    pub async fn embed_texts_batched(
+        &self,
+        texts: Vec<String>,
+        truncate: Option<bool>,
+    ) -> Result<(Vec<Vec<f32>>, usize, String, usize), AppError> {
+        crate::engine::metrics::ModelMetrics::add(&self.session.metrics.requests, 1);
+        if texts.is_empty() {
+            return Ok((vec![], 0, self.session.active_provider.clone(), 0));
+        }
+        let session = std::sync::Arc::clone(&self.session);
+        let (encodings, prompt_tokens, truncated_items) =
+            tokio::task::spawn_blocking(move || session.tokenize_embed_texts(texts, truncate))
+                .await
+                .map_err(|e| AppError::Internal(format!("Tokenization task join error: {e}")))??;
+        let weight = encodings.len().max(1);
+        let (embeddings, backend) = self
+            .get_embed_batcher()
+            .submit(EncodingBatchJob { encodings }, weight)
+            .await?;
+        Ok((embeddings, prompt_tokens, backend, truncated_items))
+    }
+
+    /// Async, cross-request batched reranking inference.
+    /// Returns `(scores, prompt_tokens, backend_that_ran, truncated_items)`.
+    pub async fn rerank_documents_batched(
+        &self,
+        query: String,
+        documents: Vec<String>,
+        truncate: Option<bool>,
+    ) -> Result<(Vec<f32>, usize, String, usize), AppError> {
+        crate::engine::metrics::ModelMetrics::add(&self.session.metrics.requests, 1);
+        if documents.is_empty() {
+            return Ok((vec![], 0, self.session.active_provider.clone(), 0));
+        }
+        let session = std::sync::Arc::clone(&self.session);
+        let (encodings, prompt_tokens, truncated_items) = tokio::task::spawn_blocking(move || {
+            session.tokenize_rerank_documents(&query, &documents, truncate)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("Tokenization task join error: {e}")))??;
+        let weight = encodings.len().max(1);
+        let (scores, backend) = self
+            .get_rerank_batcher()
+            .submit(EncodingBatchJob { encodings }, weight)
+            .await?;
+        Ok((scores, prompt_tokens, backend, truncated_items))
+    }
+
     pub fn embed_texts(
         &self,
         texts: Vec<String>,
@@ -3704,5 +4227,16 @@ mod decision_tests {
         assert_eq!(temperatures.per_candidate_count[&3], 4.0);
 
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn detects_bfc_arena_oom_errors() {
+        let bfc = AppError::Inference(
+            "BFCArena::AllocateRawInternal Available memory of 79048448 is smaller than requested bytes of 258355200".to_string(),
+        );
+        assert!(OneShotSession::is_arena_oom_error(&bfc));
+
+        let other = AppError::Inference("Shape mismatch".to_string());
+        assert!(!OneShotSession::is_arena_oom_error(&other));
     }
 }

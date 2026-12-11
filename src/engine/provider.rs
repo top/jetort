@@ -138,6 +138,20 @@ pub fn build_cuda_ep(config: &ModelConfig) -> ort::ep::CUDA {
         .with_conv_max_workspace(false);
 
     if let Some(limit_mb) = config.cuda_memory_limit_mb {
+        let model_mb = config
+            .path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len() / (1024 * 1024))
+            .unwrap_or(0);
+        if model_mb > 0 && (limit_mb as u64) < model_mb.saturating_mul(2) {
+            tracing::warn!(
+                model = %config.name,
+                limit_mb = limit_mb,
+                model_mb = model_mb,
+                "cuda_memory_limit_mb is tight relative to model size; BFCArena includes both weights and activations and may OOM on long sequences"
+            );
+        }
         info!(
             model = %config.name,
             limit_mb = limit_mb,

@@ -36,6 +36,26 @@ pub enum AppError {
     NotImplemented(String),
 }
 
+impl AppError {
+    /// Same variant and message, for fanning one failure out to several waiting requests.
+    pub fn duplicate(&self) -> AppError {
+        match self {
+            AppError::Config(m) => AppError::Config(m.clone()),
+            AppError::ModelNotFound(m) => AppError::ModelNotFound(m.clone()),
+            AppError::ModelNotLoaded { name, state } => AppError::ModelNotLoaded {
+                name: name.clone(),
+                state: state.clone(),
+            },
+            AppError::InvalidInput(m) => AppError::InvalidInput(m.clone()),
+            AppError::Unprocessable(m) => AppError::Unprocessable(m.clone()),
+            AppError::Inference(m) => AppError::Inference(m.clone()),
+            AppError::Tokenizer(m) => AppError::Tokenizer(m.clone()),
+            AppError::Internal(m) => AppError::Internal(m.clone()),
+            AppError::NotImplemented(m) => AppError::NotImplemented(m.clone()),
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct ErrorResponse {
     pub error: String,

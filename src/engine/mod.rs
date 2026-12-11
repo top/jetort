@@ -1,6 +1,9 @@
 pub mod audio;
+pub mod batch_plan;
+pub mod batcher;
 pub mod hf;
 pub mod memory;
+pub mod metrics;
 pub mod onnx_introspect;
 pub mod provider;
 pub mod provider_chain;

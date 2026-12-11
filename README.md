@@ -453,11 +453,15 @@ The response preserves OpenAI's `object/data` schema and adds optional runtime m
 
 Direct, high-performance tensor buffer exchange for low-level integration and Triton migration.
 
-#### Health Probes:
+#### Health & Metrics Probes:
 ```bash
 curl -i http://localhost:11433/v2/health/live
 curl -i http://localhost:11433/v2/health/ready
+curl -s http://localhost:11433/v1/health/memory | jq
+curl -s http://localhost:11433/metrics
 ```
+- `/v1/health/memory` reports process RSS, system available memory, and per-model runtime counters (`primary_chunks`, `fallback_chunks`, `oom_events`, `coalesced_requests`, `truncated_items`, `fallback_active`).
+- `/metrics` exposes the same gauges and counters in Prometheus text exposition format.
 
 #### Inspect Model Input/Output Signatures:
 ```bash
@@ -509,6 +513,10 @@ models:
     providers: ["auto"]           # "auto", "TensorRT", "CUDA", "CoreML", "CPU"
     load_on_startup: true         # Load after startup TensorRT cache attempts complete
     # trt_cache_dir: "./custom-cache" # Optional; defaults to .cache/<name>
+    # truncate: true              # Default policy when input > ctx_size (false returns HTTP 400; per-request `truncate` overrides)
+    # batch_window_ms: 0          # Optional wait window to coalesce concurrent requests (0 = zero-delay natural batching under load)
+    # fallback_idle_secs: 300     # Seconds an unused over-profile CUDA fallback session stays resident before eviction
+    # cuda_memory_limit_mb: null  # Optional hard CUDA BFCArena cap; omit for dynamic allocation + automatic post-run shrinkage
     intra_threads: 2
     inter_threads: 1
 
@@ -589,6 +597,13 @@ build. If loading fails, `meta.state` is `failed` and the model is not served as
 
 `POST /v2/repository/models/:name/load` returns
 `202 Accepted`; unloading an active model is deferred until its current requests finish.
+
+#### Dynamic Scheduling, Memory Shrinkage & OOM Recovery
+- **Automatic Arena Shrinkage**: Every forward pass sets ONNX Runtime's `memory.enable_memory_arena_shrinkage` (`cpu:0;gpu:0`) via `RunOptions`, releasing temporary activation buffers immediately after execution. Setting `cuda_memory_limit_mb` is generally unnecessary unless you explicitly need a hard per-model cap.
+- **Length-Sorted Bucketing & Per-Chunk Routing**: Embedding and rerank batches are sorted by token length before chunking (and restored to original request order afterward), keeping in-profile items on TensorRT while routing only over-profile items to the fallback backend.
+- **Cross-Request Micro-Batching**: Concurrent `/v1/embeddings` and `/v1/rerank` requests automatically coalesce while the device is busy (`batch_window_ms: 0` adds zero latency on an idle server).
+- **AIMD OOM Self-Healing & Fallback Idle Eviction**: On any `BFCArena` / CUDA OOM, JetOrt resets a poisoned fallback pool, halves the batch and retries down to `batch=1`, and adapts its internal cost ceiling via AIMD. Idle over-profile fallback sessions are automatically reclaimed after `fallback_idle_secs` (and prioritized for eviction under memory pressure before unloading primary models).
+- **Explicit Truncation Policy**: `/v1/embeddings` and `/v1/rerank` accept an optional `truncate: bool` field overriding the model default (`truncate: true`). When truncation occurs, responses include `X-JetOrt-Truncated: true` and `X-JetOrt-Truncated-Items`; when `truncate: false`, inputs exceeding `ctx_size` are rejected with HTTP `400`.
 
 ---
 
