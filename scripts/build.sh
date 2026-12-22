@@ -54,7 +54,9 @@ done
 cd "$PROJECT_ROOT"
 
 # --- 1. Update source -------------------------------------------------------
-if [ "$PULL" = true ] && git rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
+if [ "$PULL" = true ] && ! git rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
+    echo "[pull] skipped: no git upstream for this checkout"
+elif [ "$PULL" = true ]; then
     if git diff --quiet && git diff --cached --quiet; then
         before="$(git rev-parse HEAD)"
         echo "[pull] git pull --ff-only"
