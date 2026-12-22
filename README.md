@@ -116,9 +116,9 @@ For a CPU-only binary (without GPU EP wrappers):
 ```bash
 cargo build --release --no-default-features
 ```
-On a Jetson (builds and installs the user systemd service):
+On a Jetson or Linux server (pulls, builds, installs and restarts the user systemd service):
 ```bash
-./scripts/jetson.sh
+./scripts/build.sh
 ```
 The compiled binary will be located at `target/release/jetort`. Because ONNX Runtime is loaded dynamically at runtime (`load-dynamic`), building does not require CUDA toolkits, TensorRT headers, or CMake at compile time.
 
@@ -644,15 +644,18 @@ with `ldconfig`/`ldd` and skipped without downloading or overwriting anything.
    ./scripts/setup_onnxruntime.sh --check
    ```
 
-2. **Build and start on Jetson**:
+2. **Build and start (also the update command)**:
    ```bash
-   ./scripts/jetson.sh
+   ./scripts/build.sh
    ```
-   `jetson.sh` runs `cargo build --release` (via `scripts/build.sh`) and then
-   `install-user-service.sh`. `--no-service` builds only. `--no-start` installs the unit
-   without restarting it. On Jetson it also installs `jetort-gpu-awake.service` (sudo),
-   which disables GPU railgating: without it the first request after ~1 s idle pays a
-   GPU power-up (~210 ms instead of ~50 ms for a small embedding batch on AGX Orin).
+   `build.sh` runs `git pull --ff-only` (skipped with local changes or `--no-pull`),
+   `cargo build --release`, then on Linux with systemd:
+   - on Jetson, installs `jetort-gpu-awake.service` once (sudo). It disables GPU
+     railgating: otherwise the first request after ~1 s idle pays a GPU power-up
+     (~210 ms instead of ~50 ms for a small embedding batch on AGX Orin);
+   - installs `~/.config/systemd/user/jetort.service` if absent (an existing unit is kept,
+     so hand-edited config paths survive) and restarts it on the new binary.
+   `--no-service` builds only.
 
    TensorRT builds also write an EPContext model (`.cache/<model>/ctx.onnx`). Later
    starts load it instead of parsing the ONNX weights (lower host memory, faster load).
@@ -669,7 +672,7 @@ For a complete fresh installation:
 
 ```bash
 ./scripts/setup_onnxruntime.sh &&
-./scripts/jetson.sh
+./scripts/build.sh
 ```
 
 4. **Systemd Service Management**:
