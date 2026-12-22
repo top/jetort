@@ -14,6 +14,7 @@ Usage: jetson.sh [--no-service] [--no-start]
 
 Builds target/release/jetort (`cargo build --release`) and installs/starts the
 user systemd service (~/.config/systemd/user/jetort.service).
+On Jetson it also installs jetort-gpu-awake.service (disables GPU railgating; needs sudo).
 EOF
 }
 
@@ -28,6 +29,13 @@ while [ "$#" -gt 0 ]; do
 done
 
 "$SCRIPT_DIR/build.sh"
+
+# GPU railgating adds ~150 ms to the first request after an idle second.
+if ls /sys/class/devfreq/*.gpu/device/railgate_enable >/dev/null 2>&1; then
+    sudo install -m 644 "$SCRIPT_DIR/jetort-gpu-awake.service" /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now jetort-gpu-awake.service
+fi
 
 if [ "$INSTALL_SERVICE" = true ]; then
     if [ "$START_SERVICE" = true ]; then

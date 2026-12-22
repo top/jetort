@@ -836,6 +836,8 @@ impl OneShotSession {
         let mut active_precision: Option<String> = None;
         let mut last_err = None;
         let mut trt_cache_retried = false;
+        // Set when the TensorRT session came from the EPContext model; pool replicas reuse it.
+        let mut trt_ctx_load: Option<std::path::PathBuf> = None;
         let selection = provider_chain::selection_plan(&config.providers);
         for warning in &selection.fallback_warnings {
             warn!(model = %config.name, "{warning}");
@@ -1004,7 +1006,53 @@ impl OneShotSession {
                     &cache_dir_for_manifest,
                     Some(&effective_model_path),
                 );
-                let commit_result = configured_builder.commit_from_file(&effective_model_path);
+                let current_manifest = current_trt_manifest(
+                    &effective_model_path,
+                    &cache_dir_for_manifest,
+                    &target_precision.to_string(),
+                    &trt_profile_signature_from_shapes(
+                        &applied_before_commit.min_shapes,
+                        &applied_before_commit.opt_shapes,
+                        &applied_before_commit.max_shapes,
+                    ),
+                );
+                let ctx_path = crate::engine::provider::trt_ctx_model_path(&cache_dir_for_manifest);
+                let commit_result = if current_manifest.as_ref().is_some_and(|m| {
+                    crate::engine::provider::trt_cache_is_ready(&cache_dir_for_manifest, m)
+                }) {
+                    // ORT 1.28 never allocates execution-context memory for an EPContext
+                    // engine when context memory sharing is on (enqueue fails with
+                    // "setDeviceMemoryV2 should be called"), so the ctx session opts out.
+                    let ctx_config = ModelConfig {
+                        context_memory_sharing: false,
+                        ..config.clone()
+                    };
+                    match create_base_builder(&ctx_config)
+                        .and_then(|b| {
+                            configure_builder_for_provider_with_precision(
+                                b,
+                                &ctx_config,
+                                provider_name,
+                                target_precision,
+                                Some(&effective_model_path),
+                            )
+                            .map_err(|e| e.to_string())
+                        })
+                        .and_then(|mut b| b.commit_from_file(&ctx_path).map_err(|e| e.to_string()))
+                    {
+                        Ok(sess) => {
+                            info!(model = %config.name, ctx = %ctx_path.display(), "Loaded TensorRT EPContext model (ONNX weights not parsed)");
+                            trt_ctx_load = Some(ctx_path.clone());
+                            Ok(sess)
+                        }
+                        Err(e) => {
+                            warn!(model = %config.name, error = %e, "EPContext load failed; loading the full ONNX graph");
+                            configured_builder.commit_from_file(&effective_model_path)
+                        }
+                    }
+                } else {
+                    configured_builder.commit_from_file(&effective_model_path)
+                };
 
                 // Stop telemetry thread
                 telemetry_active.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1024,16 +1072,7 @@ impl OneShotSession {
                             .canonical_name()
                             .to_string();
                         active_precision = Some(target_precision.to_string());
-                        let profile_sig = trt_profile_signature_from_shapes(
-                            &applied_before_commit.min_shapes,
-                            &applied_before_commit.opt_shapes,
-                            &applied_before_commit.max_shapes,
-                        );
-                        if let Some(manifest) = current_trt_manifest(
-                            &effective_model_path,
-                            &target_precision.to_string(),
-                            &profile_sig,
-                        ) {
+                        if let Some(manifest) = current_manifest {
                             if let Err(err) = write_trt_manifest(&cache_dir_for_manifest, &manifest) {
                                 warn!(
                                     model = %config.name,
@@ -1052,179 +1091,95 @@ impl OneShotSession {
                         let cache_dir = trt_cache_dir(config);
                         let err_text = e.to_string();
 
-                        // Missing EP shape profiles is a session-config bug, not a bad engine.
-                        // Keep the cache, rebuild options (applied_trt_profiles covers all ONNX
-                        // inputs), and retry the SAME engine once. Never quarantine for this.
-                        if !trt_cache_retried
-                            && has_cached_trt_engine(&cache_dir)
-                            && is_missing_trt_shape_profile_error(&err_text)
-                        {
+                        // One retry per load, and only against an existing cache:
+                        // - missing EP shape profile: a session-config bug, not a bad engine.
+                        //   Reuse the SAME cache with complete profiles; never quarantine.
+                        // - corrupt/incompatible engine: quarantine and rebuild once.
+                        let retry = if trt_cache_retried || !has_cached_trt_engine(&cache_dir) {
+                            None
+                        } else if is_missing_trt_shape_profile_error(&err_text) {
+                            Some(false)
+                        } else if is_corrupt_trt_engine_error(&err_text) {
+                            Some(true)
+                        } else {
+                            None
+                        };
+                        if let Some(quarantine) = retry {
                             trt_cache_retried = true;
-                            warn!(
-                                model = %config.name,
-                                provider = "TensorRT",
-                                error = %err_text,
-                                "⚠️ TensorRT session create failed: EP options omitted a dynamic input profile; retrying SAME cache with complete profiles (engine not quarantined)"
-                            );
-                            let mut retry_builder =
-                                match create_base_builder(config).and_then(|b| {
-                                    configure_builder_for_provider_with_precision(
-                                        b,
-                                        config,
-                                        provider_name,
-                                        target_precision,
-                                        Some(&effective_model_path),
-                                    )
-                                    .map_err(|err| err.to_string())
-                                }) {
-                                    Ok(builder) => builder,
-                                    Err(err) => {
-                                        last_err = Some(err);
-                                        continue;
-                                    }
-                                };
-                            let retry_applied = applied_trt_profiles(
-                                config,
-                                &cache_dir,
-                                Some(&effective_model_path),
-                            );
+                            if quarantine {
+                                match quarantine_trt_cache(&cache_dir) {
+                                    Ok(dest) => warn!(
+                                        model = %config.name,
+                                        quarantine = %dest.display(),
+                                        error = %err_text,
+                                        "⚠️ TensorRT engine deserialize failed (corrupt/incompatible cache); quarantined and recompiling once"
+                                    ),
+                                    Err(qerr) => warn!(
+                                        model = %config.name,
+                                        error = %qerr,
+                                        "Failed to quarantine TensorRT cache after deserialize error"
+                                    ),
+                                }
+                            } else {
+                                warn!(
+                                    model = %config.name,
+                                    error = %err_text,
+                                    "⚠️ TensorRT session create failed: EP options omitted a dynamic input profile; retrying SAME cache with complete profiles (engine not quarantined)"
+                                );
+                            }
+                            let mut retry_builder = match create_base_builder(config).and_then(|b| {
+                                configure_builder_for_provider_with_precision(
+                                    b,
+                                    config,
+                                    provider_name,
+                                    target_precision,
+                                    Some(&effective_model_path),
+                                )
+                                .map_err(|err| err.to_string())
+                            }) {
+                                Ok(builder) => builder,
+                                Err(err) => {
+                                    last_err = Some(err);
+                                    continue;
+                                }
+                            };
+                            let retry_applied =
+                                applied_trt_profiles(config, &cache_dir, Some(&effective_model_path));
                             match retry_builder.commit_from_file(&effective_model_path) {
                                 Ok(sess) => {
                                     info!(
                                         model = %config.name,
-                                        provider = provider_chain::Backend::TensorRt.canonical_name(),
                                         precision = %target_precision,
-                                        "✨ Model successfully initialized and active on provider 'TensorRT' (cache reused after profile-option fix)"
+                                        quarantined = quarantine,
+                                        "✨ Model successfully initialized and active on provider 'TensorRT' (after one cache retry)"
                                     );
                                     session_opt = Some(sess);
                                     active_provider = provider_chain::Backend::TensorRt
                                         .canonical_name()
                                         .to_string();
                                     active_precision = Some(target_precision.to_string());
-                                    if let Some(manifest) = {
-                                        let profile_sig = trt_profile_signature_from_shapes(
+                                    if let Some(manifest) = current_trt_manifest(
+                                        &effective_model_path,
+                                        &cache_dir,
+                                        &target_precision.to_string(),
+                                        &trt_profile_signature_from_shapes(
                                             &retry_applied.min_shapes,
                                             &retry_applied.opt_shapes,
                                             &retry_applied.max_shapes,
-                                        );
-                                        current_trt_manifest(
-                                            &effective_model_path,
-                                            &target_precision.to_string(),
-                                            &profile_sig,
-                                        )
-                                    } {
+                                        ),
+                                    ) {
                                         let _ = write_trt_manifest(&cache_dir, &manifest);
                                     }
                                     break;
                                 }
                                 Err(retry_err) => {
                                     crate::engine::memory::trim_allocator_heap();
-                                    last_err = Some(format!(
-                                        "TensorRT profile-option retry failed: {retry_err}"
-                                    ));
-                                    // Fall through to CUDA/CPU — do not quarantine a good engine.
+                                    last_err = Some(format!("TensorRT cache retry failed: {retry_err}"));
                                     if let Some(next) = candidate_providers.get(idx + 1) {
                                         let line = provider_chain::classify_provider_failure(
                                             &retry_err.to_string(),
                                         )
-                                        .warning_line(&provider_chain::canonical_provider_name(
-                                            next,
-                                        ));
-                                        warn!(model = %config.name, "{line}");
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-
-                        // Only quarantine when the engine file itself looks corrupt / incompatible.
-                        if !trt_cache_retried
-                            && has_cached_trt_engine(&cache_dir)
-                            && is_corrupt_trt_engine_error(&err_text)
-                        {
-                            trt_cache_retried = true;
-                            match quarantine_trt_cache(&cache_dir) {
-                                Ok(dest) => {
-                                    warn!(
-                                        model = %config.name,
-                                        provider = "TensorRT",
-                                        quarantine = %dest.display(),
-                                        error = %err_text,
-                                        "⚠️ TensorRT engine deserialize failed (corrupt/incompatible cache); quarantined and recompiling once — this is not a fallback to TensorRT"
-                                    );
-                                }
-                                Err(qerr) => {
-                                    warn!(
-                                        model = %config.name,
-                                        error = %qerr,
-                                        "Failed to quarantine TensorRT cache after deserialize error"
-                                    );
-                                }
-                            }
-                            // Rebuild once against an empty cache before leaving TensorRT.
-                            let mut retry_builder =
-                                match create_base_builder(config).and_then(|b| {
-                                    configure_builder_for_provider_with_precision(
-                                        b,
-                                        config,
-                                        provider_name,
-                                        target_precision,
-                                        Some(&effective_model_path),
-                                    )
-                                    .map_err(|err| err.to_string())
-                                }) {
-                                    Ok(builder) => builder,
-                                    Err(err) => {
-                                        last_err = Some(err);
-                                        continue;
-                                    }
-                                };
-                            let recompile_cache_dir = trt_cache_dir(config);
-                            let recompile_applied = applied_trt_profiles(
-                                config,
-                                &recompile_cache_dir,
-                                Some(&effective_model_path),
-                            );
-                            match retry_builder.commit_from_file(&effective_model_path) {
-                                Ok(sess) => {
-                                    info!(
-                                        model = %config.name,
-                                        provider = provider_chain::Backend::TensorRt.canonical_name(),
-                                        precision = %target_precision,
-                                        "✨ Model successfully initialized and active on provider 'TensorRT'"
-                                    );
-                                    session_opt = Some(sess);
-                                    active_provider = provider_chain::Backend::TensorRt
-                                        .canonical_name()
-                                        .to_string();
-                                    active_precision = Some(target_precision.to_string());
-                                    if let Some(manifest) = {
-                                        let profile_sig = trt_profile_signature_from_shapes(
-                                            &recompile_applied.min_shapes,
-                                            &recompile_applied.opt_shapes,
-                                            &recompile_applied.max_shapes,
-                                        );
-                                        current_trt_manifest(
-                                            &effective_model_path,
-                                            &target_precision.to_string(),
-                                            &profile_sig,
-                                        )
-                                    } {
-                                        let _ = write_trt_manifest(&recompile_cache_dir, &manifest);
-                                    }
-                                    break;
-                                }
-                                Err(retry_err) => {
-                                    crate::engine::memory::trim_allocator_heap();
-                                    last_err =
-                                        Some(format!("TensorRT recompile failed: {retry_err}"));
-                                    if let Some(next) = candidate_providers.get(idx + 1) {
-                                        let line = FallbackReason::SessionCreateFailed {
-                                            detail: retry_err.to_string(),
-                                        }
-                                        .warning_line(&provider_chain::canonical_provider_name(
-                                            next,
-                                        ));
+                                        .warning_line(&provider_chain::canonical_provider_name(next));
                                         warn!(model = %config.name, "{line}");
                                     }
                                     continue;
@@ -1464,11 +1419,15 @@ impl OneShotSession {
                 "Initializing additional sessions for session pool..."
             );
             for pool_idx in 1..pool_target {
+                let replica_config = ModelConfig {
+                    context_memory_sharing: config.context_memory_sharing && trt_ctx_load.is_none(),
+                    ..config.clone()
+                };
                 let builder_res = if provider_chain::is_tensorrt_name(&active_provider) {
-                    create_base_builder(config).and_then(|b| {
+                    create_base_builder(&replica_config).and_then(|b| {
                         configure_builder_for_provider_with_precision(
                             b,
-                            config,
+                            &replica_config,
                             &active_provider,
                             detected_precision,
                             Some(&effective_model_path),
@@ -1483,7 +1442,12 @@ impl OneShotSession {
                 };
 
                 match builder_res {
-                    Ok(mut b) => match b.commit_from_file(&effective_model_path) {
+                    Ok(mut b) => match b.commit_from_file(
+                        trt_ctx_load
+                            .as_deref()
+                            .filter(|_| provider_chain::is_tensorrt_name(&active_provider))
+                            .unwrap_or(&effective_model_path),
+                    ) {
                         Ok(extra_sess) => {
                             sessions.push(extra_sess);
                         }

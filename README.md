@@ -650,7 +650,14 @@ with `ldconfig`/`ldd` and skipped without downloading or overwriting anything.
    ```
    `jetson.sh` runs `cargo build --release` (via `scripts/build.sh`) and then
    `install-user-service.sh`. `--no-service` builds only. `--no-start` installs the unit
-   without restarting it.
+   without restarting it. On Jetson it also installs `jetort-gpu-awake.service` (sudo),
+   which disables GPU railgating: without it the first request after ~1 s idle pays a
+   GPU power-up (~210 ms instead of ~50 ms for a small embedding batch on AGX Orin).
+
+   TensorRT builds also write an EPContext model (`.cache/<model>/ctx.onnx`). Later
+   starts load it instead of parsing the ONNX weights (lower host memory, faster load).
+   A cache whose manifest no longer matches the ONNX graph, its `.data` weights, the
+   driver or the precision is moved to `.cache/<model>.quarantine` and rebuilt.
 
    At runtime on NVIDIA systems, JetOrt uses TensorRT when `libnvinfer.so` and
    `libonnxruntime_providers_tensorrt.so` are available alongside `libonnxruntime.so`,

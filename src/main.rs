@@ -99,12 +99,23 @@ fn compile_model_cache(
         .ok_or_else(|| format!("Model '{model_name}' is not configured"))?;
     let cache_dir = jetort::engine::provider::trt_cache_dir(model_config);
     if let Some(manifest) = trt_manifest_for(model_config) {
-        if jetort::engine::provider::trt_cache_is_current(&cache_dir, &manifest) {
+        if jetort::engine::provider::trt_cache_is_ready(&cache_dir, &manifest) {
             info!(
                 model = model_name,
                 cache_dir, "TensorRT cache manifest matches; skipping compile"
             );
             return Ok(());
+        }
+        // ORT keys engines by graph structure, so a stale engine (changed weights,
+        // driver, precision) or one without an EPContext model would simply be
+        // reloaded. Move it aside so this run really rebuilds.
+        if jetort::engine::provider::has_cached_trt_engine(&cache_dir) {
+            let moved = jetort::engine::provider::quarantine_trt_cache(&cache_dir)?;
+            warn!(
+                model = model_name,
+                quarantine = %moved.display(),
+                "TensorRT cache is stale or lacks an EPContext model; rebuilding"
+            );
         }
     } else if jetort::engine::provider::has_cached_trt_engine(&cache_dir) {
         info!(
@@ -164,7 +175,7 @@ fn precompile_missing_caches(
         let cache_dir = jetort::engine::provider::trt_cache_dir(model);
         let current = manifest_for_path(model, &model_path, &inspection);
         let reusable = current.as_ref().is_some_and(|manifest| {
-            jetort::engine::provider::trt_cache_is_current(&cache_dir, manifest)
+            jetort::engine::provider::trt_cache_is_ready(&cache_dir, manifest)
         });
         if !reusable {
             pending.push(model.name.clone());
@@ -248,6 +259,7 @@ fn manifest_for_path(
     };
     jetort::engine::provider::current_trt_manifest(
         model_path,
+        &jetort::engine::provider::trt_cache_dir(model),
         precision,
         &jetort::engine::provider::trt_profile_signature(model),
     )

@@ -1,0 +1,15 @@
+# Keeps the Jetson GPU powered between requests. With railgating on, the first
+# request after ~1 s idle pays a GPU power-up: measured on AGX Orin, a 4-item
+# embedding took ~210 ms instead of ~50 ms. Cost: slightly higher idle power.
+[Unit]
+Description=Disable Jetson GPU railgating for low-latency inference
+After=nvpmodel.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for f in /sys/class/devfreq/*.gpu/device/railgate_enable; do echo 0 > "$f"; done'
+ExecStop=/bin/sh -c 'for f in /sys/class/devfreq/*.gpu/device/railgate_enable; do echo 1 > "$f"; done'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

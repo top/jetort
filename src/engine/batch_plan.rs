@@ -131,26 +131,20 @@ impl AdaptiveCostLimit {
     /// The allocator rejected `cost`: halve below it. Returns the new limit.
     pub fn on_oom(&self, cost: u64) -> u64 {
         let target = (cost / 2).max(1);
-        let previous = self
-            .limit
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.min(target))
-            })
-            .unwrap_or(target);
-        previous.min(target)
+        self.limit.fetch_min(target, Ordering::AcqRel).min(target)
     }
 
     /// `cost` ran fine. When it was close to the ceiling, probe upward by 1/8.
     pub fn on_success(&self, cost: u64) {
+        let cur = self.limit.load(Ordering::Acquire);
+        if cur == Self::UNBOUNDED || cost.saturating_mul(4) < cur.saturating_mul(3) {
+            return;
+        }
+        let grown = cur.saturating_add((cur / 8).max(1)).max(cost);
+        // ponytail: one CAS attempt; losing a race just skips this probe step.
         let _ = self
             .limit
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if cur == Self::UNBOUNDED || cost.saturating_mul(4) < cur.saturating_mul(3) {
-                    return None;
-                }
-                let grown = cur.saturating_add((cur / 8).max(1));
-                Some(grown.max(cost))
-            });
+            .compare_exchange(cur, grown, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 

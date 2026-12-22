@@ -196,6 +196,18 @@ pub fn trt_cache_dir(config: &ModelConfig) -> String {
 
 const TRT_MANIFEST_FILE: &str = "jetort-trt-manifest.json";
 
+/// EPContext model ORT writes next to the engine on a fresh build.
+pub fn trt_ctx_model_path(cache_dir: &str) -> std::path::PathBuf {
+    std::path::Path::new(cache_dir).join("ctx.onnx")
+}
+
+/// The cache can be served as-is: engine + matching manifest + EPContext model.
+/// Anything less is rebuilt, because ORT names engines by graph structure and
+/// would otherwise silently reload a stale engine after a weights-only change.
+pub fn trt_cache_is_ready(cache_dir: &str, current: &TrtCacheManifest) -> bool {
+    trt_cache_is_current(cache_dir, current) && trt_ctx_model_path(cache_dir).is_file()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TrtCacheManifest {
     pub onnx_sha256: String,
@@ -205,6 +217,12 @@ pub struct TrtCacheManifest {
     pub compute_capability: String,
     pub precision: String,
     pub profile_shapes: String,
+    /// Graph file size and mtime when `onnx_sha256` was computed: lets the next
+    /// start skip re-hashing an unchanged file. Not part of the match.
+    #[serde(default)]
+    pub onnx_size: u64,
+    #[serde(default)]
+    pub onnx_mtime: u64,
 }
 
 pub fn trt_profile_signature_from_shapes(
@@ -333,11 +351,14 @@ pub fn manifest_matches(stored: &TrtCacheManifest, current: &TrtCacheManifest) -
     // profile_shapes describes the engine that was built. A newer compile-time preference
     // (e.g. widening max seq from 512 → 2048) must not force every Jetson cache to rebuild;
     // over-profile requests fall back to CUDA at runtime instead.
+    // A failed probe (nvidia-smi not ready early in boot) reports "unknown"; that
+    // must not trigger a multi-minute rebuild, so unknown matches anything.
+    let probed = |a: &str, b: &str| a == b || a == "unknown" || b == "unknown";
     stored.onnx_sha256 == current.onnx_sha256
-        && stored.tensorrt_version == current.tensorrt_version
-        && stored.cuda_version == current.cuda_version
-        && stored.driver_version == current.driver_version
-        && stored.compute_capability == current.compute_capability
+        && probed(&stored.tensorrt_version, &current.tensorrt_version)
+        && probed(&stored.cuda_version, &current.cuda_version)
+        && probed(&stored.driver_version, &current.driver_version)
+        && probed(&stored.compute_capability, &current.compute_capability)
         && stored.precision == current.precision
 }
 
@@ -356,20 +377,49 @@ pub fn hash_file_sha256(path: &std::path::Path) -> Option<String> {
     Some(format!("{:x}", hasher.finalize()))
 }
 
+fn size_and_mtime(path: &std::path::Path) -> Option<(u64, u64)> {
+    let meta = path.metadata().ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some((meta.len(), mtime))
+}
+
 pub fn current_trt_manifest(
     model_path: &std::path::Path,
+    cache_dir: &str,
     precision: &str,
     profile_shapes: &str,
 ) -> Option<TrtCacheManifest> {
     let (cuda_version, driver_version, compute_capability) = probe_nvidia_versions();
+    let (onnx_size, onnx_mtime) = size_and_mtime(model_path)?;
+    // ponytail: size+mtime gate on the stored hash; a same-size rewrite that
+    // preserves mtime would be missed. Delete the manifest to force a re-hash.
+    let graph_hash = read_trt_manifest(cache_dir)
+        .filter(|m| m.onnx_size == onnx_size && m.onnx_mtime == onnx_mtime && onnx_mtime > 0)
+        .and_then(|m| m.onnx_sha256.split('+').next().map(str::to_string))
+        .or_else(|| hash_file_sha256(model_path))?;
+    let mut onnx_sha256 = graph_hash;
+    // External-data graphs keep weights in `<file>.data`; the graph alone does not
+    // change when weights are re-quantized. ponytail: size+mtime, not a content hash
+    // (hashing GBs on every start is too slow); other external-data names are not covered.
+    let sidecar = std::path::PathBuf::from(format!("{}.data", model_path.display()));
+    if let Some((len, mtime)) = size_and_mtime(&sidecar) {
+        onnx_sha256 = format!("{onnx_sha256}+data:{len}:{mtime}");
+    }
     Some(TrtCacheManifest {
-        onnx_sha256: hash_file_sha256(model_path)?,
+        onnx_sha256,
         tensorrt_version: probe_tensorrt_version(),
         cuda_version,
         driver_version,
         compute_capability,
         precision: precision.to_string(),
         profile_shapes: profile_shapes.to_string(),
+        onnx_size,
+        onnx_mtime,
     })
 }
 
@@ -935,9 +985,17 @@ pub fn build_tensorrt_ep(
             "Configuring TensorRT engine and timing cache"
         );
         let timing_cache_file = format!("{}/timing.cache", cache_dir);
+        // A fresh build also writes an EPContext model (`ctx.onnx`) that points at
+        // the engine. Loading it skips parsing the ONNX weights: on Orin this cut a
+        // 1.2 GB embedding model from 6.2 GB to 2.6 GB RSS and 8 s to 1.3 s load.
+        // With dumping enabled ORT resolves the engine cache path relative to the
+        // ctx file's directory, hence "." — engines still land in `cache_dir`.
         trt = trt
             .with_engine_cache(true)
-            .with_engine_cache_path(&cache_dir)
+            .with_engine_cache_path(".")
+            .with_dump_ep_context_model(true)
+            .with_ep_context_file_path(trt_ctx_model_path(&cache_dir).display())
+            .with_ep_context_embed_mode(0)
             .with_timing_cache(true)
             .with_timing_cache_path(timing_cache_file);
     }
@@ -1225,6 +1283,8 @@ mod tests {
             profile_shapes:
                 "min=input_ids:1x1;opt=input_ids:1x256;max=input_ids:4x512;buckets=128,256,512,1024"
                     .to_string(),
+            onnx_size: 0,
+            onnx_mtime: 0,
         };
         assert!(manifest_matches(&current, &current));
         let mut changed = current.clone();
@@ -1260,12 +1320,42 @@ mod tests {
             compute_capability: "8.7".to_string(),
             precision: "FP16".to_string(),
             profile_shapes: "min=input_ids:1x1;max=input_ids:4x512".to_string(),
+            onnx_size: 0,
+            onnx_mtime: 0,
         };
         super::write_trt_manifest(dir.to_str().unwrap(), &stored).unwrap();
         let mut current = stored.clone();
         // Default formula now prefers 4x2048 — must still reuse the on-disk engine.
         current.profile_shapes = "min=input_ids:1x1;max=input_ids:4x2048".to_string();
         assert!(trt_cache_is_current(dir.to_str().unwrap(), &current));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_ready_needs_ctx_and_tracks_external_data() {
+        let dir = std::env::temp_dir().join(format!("jetort-ctx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.to_str().unwrap();
+        let model = dir.join("m.onnx");
+        std::fs::write(&model, b"graph").unwrap();
+        std::fs::write(dir.join("x.engine"), vec![0u8; 2048]).unwrap();
+        let current = super::current_trt_manifest(&model, cache, "FP16", "p").unwrap();
+        super::write_trt_manifest(cache, &current).unwrap();
+        assert!(trt_cache_is_current(cache, &current));
+        assert!(!super::trt_cache_is_ready(cache, &current), "no ctx.onnx yet");
+        std::fs::write(super::trt_ctx_model_path(cache), b"ctx").unwrap();
+        assert!(super::trt_cache_is_ready(cache, &current));
+        // Unchanged graph file: the stored hash is reused instead of re-hashing.
+        let mut fake = current.clone();
+        fake.onnx_sha256 = "cached".to_string();
+        super::write_trt_manifest(cache, &fake).unwrap();
+        let reused = super::current_trt_manifest(&model, cache, "FP16", "p").unwrap();
+        assert_eq!(reused.onnx_sha256, "cached");
+        super::write_trt_manifest(cache, &current).unwrap();
+        // Weights-only change in the sidecar must invalidate the cache.
+        std::fs::write(format!("{}.data", model.display()), b"weights").unwrap();
+        let after = super::current_trt_manifest(&model, cache, "FP16", "p").unwrap();
+        assert!(!super::trt_cache_is_ready(cache, &after));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
