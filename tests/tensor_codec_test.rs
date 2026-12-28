@@ -489,8 +489,8 @@ fn test_semantic_trt_dynamic_profile_synthesizer() {
             dims: vec![OnnxDim::Dynamic("batch".to_string())],
         },
     ];
-    let decision_profiles =
-        synthesize_trt_profiles(&decision_inputs, 4, 1024).expect("Decision synthesis should succeed");
+    let decision_profiles = synthesize_trt_profiles(&decision_inputs, 4, 1024)
+        .expect("Decision synthesis should succeed");
     assert_eq!(
         decision_profiles.min_shapes,
         "input_ids:1x1,marker_pos:1x1,qtype:1"

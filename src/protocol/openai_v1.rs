@@ -169,6 +169,23 @@ pub struct TranscriptionJsonRequest {
 }
 
 // ---------------------------------------------------------------------------
+// OpenAI Audio Speech Protocol (/v1/audio/speech)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeechRequest {
+    #[serde(default)]
+    pub model: String,
+    pub input: String,
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub response_format: Option<String>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+}
+
+// ---------------------------------------------------------------------------
 // OpenAI Model Discovery Protocol (/v1/models)
 // ---------------------------------------------------------------------------
 

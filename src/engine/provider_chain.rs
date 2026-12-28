@@ -286,7 +286,6 @@ pub fn trt_profile_seq_cap() -> usize {
     )
 }
 
-
 /// Active TensorRT optimization-profile bounds for one loaded engine.
 /// Runtime must never call setInputShape outside these bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -180,10 +180,9 @@ mod tests {
 
     #[tokio::test]
     async fn single_job_round_trips() {
-        let b: Batcher<u32, u32> =
-            Batcher::spawn("t", config(4, 1), |jobs: Vec<u32>| async move {
-                jobs.into_iter().map(|j| Ok(j * 2)).collect()
-            });
+        let b: Batcher<u32, u32> = Batcher::spawn("t", config(4, 1), |jobs: Vec<u32>| async move {
+            jobs.into_iter().map(|j| Ok(j * 2)).collect()
+        });
         assert_eq!(b.submit(21, 1).await.unwrap(), 42);
     }
 
@@ -191,18 +190,15 @@ mod tests {
     async fn queued_jobs_coalesce_while_device_is_busy() {
         let sizes = Arc::new(Mutex::new(Vec::new()));
         let seen = sizes.clone();
-        let b: Arc<Batcher<u32, u32>> = Arc::new(Batcher::spawn(
-            "t",
-            config(8, 1),
-            move |jobs: Vec<u32>| {
+        let b: Arc<Batcher<u32, u32>> =
+            Arc::new(Batcher::spawn("t", config(8, 1), move |jobs: Vec<u32>| {
                 let seen = seen.clone();
                 async move {
                     seen.lock().unwrap().push(jobs.len());
                     tokio::time::sleep(Duration::from_millis(60)).await;
                     jobs.into_iter().map(|j| Ok(j + 1)).collect()
                 }
-            },
-        ));
+            }));
 
         let first = {
             let b = b.clone();

@@ -1,6 +1,6 @@
-use std::path::Path;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::engine::onnx_introspect::{OnnxDim, OnnxInputTensorInfo, OnnxOutputTensorInfo};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::path::Path;
 
 /// Canonical task/paradigm for models served by JetOrt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -11,6 +11,7 @@ pub enum ModelTask {
     Embedding,
     Classification,
     Asr,
+    Tts,
     Custom,
 }
 
@@ -94,6 +95,7 @@ impl ModelTask {
             ModelTask::Embedding => "embedding",
             ModelTask::Classification => "classification",
             ModelTask::Asr => "asr",
+            ModelTask::Tts => "tts",
             ModelTask::Custom => "custom",
         }
     }
@@ -107,7 +109,8 @@ impl ModelTask {
             "classification" | "classifier" | "sequenceclassification" | "textclassification" => {
                 ModelTask::Classification
             }
-            "asr" | "audio" | "speech" | "transcription" => ModelTask::Asr,
+            "asr" | "audio" | "transcription" => ModelTask::Asr,
+            "tts" | "texttospeech" | "speech" | "speechsynthesis" | "synthesis" => ModelTask::Tts,
             "custom" | "raw" | "tensor" => ModelTask::Custom,
             "auto" | "default" | "" => ModelTask::Auto,
             _ => ModelTask::Auto,
@@ -173,6 +176,11 @@ pub fn detect_task_from_path(model_dir: &Path) -> Option<ModelTask> {
         }
     }
 
+    // 2b. Single-pass TTS companion files (voices directory or lexicon)
+    if dir.join("voices").is_dir() {
+        return Some(ModelTask::Tts);
+    }
+
     // 3. Embedding model companion files
     if dir.join("1_Pooling").is_dir()
         || dir.join("sentence_bert_config.json").exists()
@@ -235,7 +243,9 @@ pub fn detect_task_from_tensors(
             || inp.dims.iter().any(|d| match d {
                 OnnxDim::Dynamic(s) => {
                     let s_low = s.to_ascii_lowercase();
-                    s_low.contains("option") || s_low.contains("choice") || s_low.contains("candidate")
+                    s_low.contains("option")
+                        || s_low.contains("choice")
+                        || s_low.contains("candidate")
                 }
                 _ => false,
             })
@@ -249,6 +259,28 @@ pub fn detect_task_from_tensors(
     });
     if has_decision_inputs || has_decision_outputs {
         return Some(ModelTask::Decision);
+    }
+
+    // 1b. Single-pass TTS models: token input + conditioning (style/speed/sid/scales) + audio output
+    let has_tts_token_in = inputs.iter().any(|inp| {
+        let n = inp.name.to_ascii_lowercase();
+        n == "input_ids" || n == "tokens" || n == "input"
+    });
+    let has_tts_cond_in = inputs.iter().any(|inp| {
+        let n = inp.name.to_ascii_lowercase();
+        n == "style"
+            || n == "style_vector"
+            || n == "speed"
+            || n == "sid"
+            || n == "speaker_id"
+            || n == "scales"
+    });
+    let has_tts_audio_out = outputs.iter().any(|out| {
+        let n = out.name.to_ascii_lowercase();
+        n == "waveform" || n == "audio" || n == "wav" || n == "output"
+    });
+    if has_tts_token_in && has_tts_cond_in && has_tts_audio_out {
+        return Some(ModelTask::Tts);
     }
 
     // 2. ASR / Audio models
@@ -333,7 +365,11 @@ pub fn resolve_task(
         if low.contains("rerank") {
             return ModelTask::Rerank;
         }
-        if low.contains("decision") || low.contains("decider") || low.contains("julia") || low.contains("laya") {
+        if low.contains("decision")
+            || low.contains("decider")
+            || low.contains("julia")
+            || low.contains("laya")
+        {
             return ModelTask::Decision;
         }
     }
@@ -357,6 +393,9 @@ pub fn builtin_alias_matches(requested: &str, task: ModelTask) -> bool {
     if requested.starts_with("text-embedding-") {
         return task == ModelTask::Embedding;
     }
+    if requested.eq_ignore_ascii_case("tts-1") || requested.eq_ignore_ascii_case("tts-1-hd") {
+        return task == ModelTask::Tts;
+    }
     false
 }
 
@@ -368,6 +407,7 @@ pub fn endpoints_for_task(task: ModelTask) -> Vec<String> {
         ModelTask::Embedding => vec!["/v1/embeddings".to_string()],
         ModelTask::Classification => vec!["/v1/classify".to_string()],
         ModelTask::Asr => vec!["/v1/audio/transcriptions".to_string()],
+        ModelTask::Tts => vec!["/v1/audio/speech".to_string()],
         ModelTask::Auto | ModelTask::Custom => vec![],
     }
 }
@@ -378,16 +418,37 @@ mod tests {
 
     #[test]
     fn parses_task_aliases() {
-        assert_eq!(ModelTask::from_str_tolerant("decision"), ModelTask::Decision);
+        assert_eq!(
+            ModelTask::from_str_tolerant("decision"),
+            ModelTask::Decision
+        );
         assert_eq!(ModelTask::from_str_tolerant("decider"), ModelTask::Decision);
-        assert_eq!(ModelTask::from_str_tolerant("systemone"), ModelTask::Decision);
-        assert_eq!(ModelTask::from_str_tolerant("system_one"), ModelTask::Decision);
+        assert_eq!(
+            ModelTask::from_str_tolerant("systemone"),
+            ModelTask::Decision
+        );
+        assert_eq!(
+            ModelTask::from_str_tolerant("system_one"),
+            ModelTask::Decision
+        );
         assert_eq!(ModelTask::from_str_tolerant("rerank"), ModelTask::Rerank);
         assert_eq!(ModelTask::from_str_tolerant("reranker"), ModelTask::Rerank);
-        assert_eq!(ModelTask::from_str_tolerant("embedding"), ModelTask::Embedding);
-        assert_eq!(ModelTask::from_str_tolerant("feature_extraction"), ModelTask::Embedding);
-        assert_eq!(ModelTask::from_str_tolerant("classification"), ModelTask::Classification);
-        assert_eq!(ModelTask::from_str_tolerant("sequence-classification"), ModelTask::Classification);
+        assert_eq!(
+            ModelTask::from_str_tolerant("embedding"),
+            ModelTask::Embedding
+        );
+        assert_eq!(
+            ModelTask::from_str_tolerant("feature_extraction"),
+            ModelTask::Embedding
+        );
+        assert_eq!(
+            ModelTask::from_str_tolerant("classification"),
+            ModelTask::Classification
+        );
+        assert_eq!(
+            ModelTask::from_str_tolerant("sequence-classification"),
+            ModelTask::Classification
+        );
         assert_eq!(ModelTask::from_str_tolerant("asr"), ModelTask::Asr);
         assert_eq!(ModelTask::from_str_tolerant("audio"), ModelTask::Asr);
         assert_eq!(ModelTask::from_str_tolerant("auto"), ModelTask::Auto);
@@ -415,12 +476,18 @@ mod tests {
             OnnxInputTensorInfo {
                 name: "input_ids".into(),
                 elem_type: 7,
-                dims: vec![OnnxDim::Dynamic("batch".into()), OnnxDim::Dynamic("tokens".into())],
+                dims: vec![
+                    OnnxDim::Dynamic("batch".into()),
+                    OnnxDim::Dynamic("tokens".into()),
+                ],
             },
             OnnxInputTensorInfo {
                 name: "marker_pos".into(),
                 elem_type: 7,
-                dims: vec![OnnxDim::Dynamic("batch".into()), OnnxDim::Dynamic("options".into())],
+                dims: vec![
+                    OnnxDim::Dynamic("batch".into()),
+                    OnnxDim::Dynamic("options".into()),
+                ],
             },
             OnnxInputTensorInfo {
                 name: "qtype".into(),
@@ -431,7 +498,10 @@ mod tests {
         let outputs = vec![OnnxOutputTensorInfo {
             name: "logits".into(),
             elem_type: 1,
-            dims: vec![OnnxDim::Dynamic("batch".into()), OnnxDim::Dynamic("options".into())],
+            dims: vec![
+                OnnxDim::Dynamic("batch".into()),
+                OnnxDim::Dynamic("options".into()),
+            ],
         }];
 
         let task = detect_task_from_tensors(&inputs, &outputs);
@@ -455,5 +525,38 @@ mod tests {
         assert!(builtin_alias_matches("whisper-1", ModelTask::Asr));
         assert!(!builtin_alias_matches("whisper-1", ModelTask::Embedding));
         assert!(!builtin_alias_matches("whisper", ModelTask::Custom));
+        assert!(builtin_alias_matches("tts-1", ModelTask::Tts));
+        assert!(builtin_alias_matches("tts-1-hd", ModelTask::Tts));
+        assert!(!builtin_alias_matches("tts-1", ModelTask::Asr));
+    }
+
+    #[test]
+    fn detects_tts_from_tensors() {
+        let inputs = vec![
+            OnnxInputTensorInfo {
+                name: "input_ids".into(),
+                elem_type: 7,
+                dims: vec![OnnxDim::Fixed(1), OnnxDim::Dynamic("seq".into())],
+            },
+            OnnxInputTensorInfo {
+                name: "style".into(),
+                elem_type: 1,
+                dims: vec![OnnxDim::Fixed(1), OnnxDim::Fixed(256)],
+            },
+            OnnxInputTensorInfo {
+                name: "speed".into(),
+                elem_type: 1,
+                dims: vec![OnnxDim::Fixed(1)],
+            },
+        ];
+        let outputs = vec![OnnxOutputTensorInfo {
+            name: "waveform".into(),
+            elem_type: 1,
+            dims: vec![OnnxDim::Dynamic("num_samples".into())],
+        }];
+        assert_eq!(
+            detect_task_from_tensors(&inputs, &outputs),
+            Some(ModelTask::Tts)
+        );
     }
 }

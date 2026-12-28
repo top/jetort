@@ -96,6 +96,14 @@ pub struct ModelConfig {
     #[serde(default, alias = "tokenizer", alias = "vocab_path", alias = "vocab")]
     pub tokenizer_path: Option<String>,
 
+    /// Optional audio sample rate override for TTS models (auto-detected from config.json when omitted).
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+
+    /// Optional default voice name for multi-voice TTS models.
+    #[serde(default)]
+    pub default_voice: Option<String>,
+
     /// Execution providers / runtime list. Defaults to ["auto"]
     #[serde(default = "default_providers", alias = "runtime")]
     pub providers: Vec<String>,
@@ -375,7 +383,10 @@ models:
             config.models[0].task,
             Some(crate::engine::task::ModelTask::Decision)
         );
-        assert_eq!(config.models[0].decision_contract, Some(DecisionContract::D1));
+        assert_eq!(
+            config.models[0].decision_contract,
+            Some(DecisionContract::D1)
+        );
 
         let ordinary: AppConfig = serde_yaml::from_str(
             r#"

@@ -1,8 +1,8 @@
 use crate::engine::registry::ModelRegistry;
 use crate::server::handlers::{
-    audio_transcriptions, get_openai_model, list_openai_models, live_check, memory_check,
-    model_infer, model_load, model_metadata, model_unload, openai_embeddings, prometheus_metrics,
-    ready_check, rerank, system_one,
+    audio_speech, audio_transcriptions, get_openai_model, list_openai_models, live_check,
+    memory_check, model_infer, model_load, model_metadata, model_unload, openai_embeddings,
+    prometheus_metrics, ready_check, rerank, system_one,
 };
 use axum::{
     extract::Request,
@@ -153,8 +153,10 @@ pub fn create_router(registry: ModelRegistry) -> Router {
         .route("/decide", post(system_one))
         .route("/v1/systemone", post(system_one))
         .route("/systemone", post(system_one))
-        // OpenAI-compatible Audio Transcriptions
+        // OpenAI-compatible Audio Transcriptions & Speech
         .route("/v1/audio/transcriptions", post(audio_transcriptions))
+        .route("/v1/audio/speech", post(audio_speech))
+        .route("/audio/speech", post(audio_speech))
         // KServe v2 Model Metadata & Raw Inference
         .route("/v2/models/:model_name", get(model_metadata))
         .route("/v2/models/:model_name/infer", post(model_infer))

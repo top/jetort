@@ -53,7 +53,10 @@ pub struct D1Calibration {
 }
 
 impl D1Calibration {
-    pub fn temperature_for(&self, question: &crate::protocol::system_one::SystemOneQuestion) -> f32 {
+    pub fn temperature_for(
+        &self,
+        question: &crate::protocol::system_one::SystemOneQuestion,
+    ) -> f32 {
         use crate::protocol::system_one::SystemOneQuestion;
         let bucket = match question {
             SystemOneQuestion::Noul { .. } => "noul".to_string(),
@@ -148,7 +151,11 @@ fn looks_like_d1_model(model_dir: &std::path::Path) -> bool {
         if cfg
             .get("architectures")
             .and_then(|v| v.as_array())
-            .is_some_and(|arr| arr.iter().filter_map(|v| v.as_str()).any(|s| s == "D1Model"))
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .any(|s| s == "D1Model")
+            })
         {
             return true;
         }
@@ -715,6 +722,7 @@ pub struct OneShotSession {
     pub d1_calibration: Option<D1Calibration>,
     pub d1_lead: String,
     pub decision_contract: crate::engine::task::DecisionContract,
+    pub tts_assets: Option<crate::engine::tts::TtsAssets>,
 }
 
 impl OneShotSession {
@@ -1073,7 +1081,8 @@ impl OneShotSession {
                             .to_string();
                         active_precision = Some(target_precision.to_string());
                         if let Some(manifest) = current_manifest {
-                            if let Err(err) = write_trt_manifest(&cache_dir_for_manifest, &manifest) {
+                            if let Err(err) = write_trt_manifest(&cache_dir_for_manifest, &manifest)
+                            {
                                 warn!(
                                     model = %config.name,
                                     error = %err,
@@ -1127,24 +1136,28 @@ impl OneShotSession {
                                     "⚠️ TensorRT session create failed: EP options omitted a dynamic input profile; retrying SAME cache with complete profiles (engine not quarantined)"
                                 );
                             }
-                            let mut retry_builder = match create_base_builder(config).and_then(|b| {
-                                configure_builder_for_provider_with_precision(
-                                    b,
-                                    config,
-                                    provider_name,
-                                    target_precision,
-                                    Some(&effective_model_path),
-                                )
-                                .map_err(|err| err.to_string())
-                            }) {
-                                Ok(builder) => builder,
-                                Err(err) => {
-                                    last_err = Some(err);
-                                    continue;
-                                }
-                            };
-                            let retry_applied =
-                                applied_trt_profiles(config, &cache_dir, Some(&effective_model_path));
+                            let mut retry_builder =
+                                match create_base_builder(config).and_then(|b| {
+                                    configure_builder_for_provider_with_precision(
+                                        b,
+                                        config,
+                                        provider_name,
+                                        target_precision,
+                                        Some(&effective_model_path),
+                                    )
+                                    .map_err(|err| err.to_string())
+                                }) {
+                                    Ok(builder) => builder,
+                                    Err(err) => {
+                                        last_err = Some(err);
+                                        continue;
+                                    }
+                                };
+                            let retry_applied = applied_trt_profiles(
+                                config,
+                                &cache_dir,
+                                Some(&effective_model_path),
+                            );
                             match retry_builder.commit_from_file(&effective_model_path) {
                                 Ok(sess) => {
                                     info!(
@@ -1174,12 +1187,15 @@ impl OneShotSession {
                                 }
                                 Err(retry_err) => {
                                     crate::engine::memory::trim_allocator_heap();
-                                    last_err = Some(format!("TensorRT cache retry failed: {retry_err}"));
+                                    last_err =
+                                        Some(format!("TensorRT cache retry failed: {retry_err}"));
                                     if let Some(next) = candidate_providers.get(idx + 1) {
                                         let line = provider_chain::classify_provider_failure(
                                             &retry_err.to_string(),
                                         )
-                                        .warning_line(&provider_chain::canonical_provider_name(next));
+                                        .warning_line(&provider_chain::canonical_provider_name(
+                                            next,
+                                        ));
                                         warn!(model = %config.name, "{line}");
                                     }
                                     continue;
@@ -1626,6 +1642,40 @@ impl OneShotSession {
             );
         }
 
+        let tts_assets = {
+            let model_dir = resolved_model_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let is_tts_task = config.task == Some(crate::engine::task::ModelTask::Tts)
+                || crate::engine::task::detect_task_from_path(model_dir)
+                    == Some(crate::engine::task::ModelTask::Tts)
+                || crate::engine::task::detect_task_from_tensors(
+                    &inspection.inputs,
+                    &inspection.outputs,
+                ) == Some(crate::engine::task::ModelTask::Tts);
+            if is_tts_task {
+                let vocab_chars = tokenizer.as_ref().map(|tok| {
+                    tok.get_vocab(true)
+                        .keys()
+                        .filter_map(|k| {
+                            let mut it = k.chars();
+                            match (it.next(), it.next()) {
+                                (Some(c), None) => Some(c),
+                                _ => None,
+                            }
+                        })
+                        .collect::<std::collections::HashSet<char>>()
+                });
+                Some(crate::engine::tts::TtsAssets::load_from_dir(
+                    model_dir,
+                    config,
+                    vocab_chars,
+                ))
+            } else {
+                None
+            }
+        };
+
         Ok(Self {
             name: config.name.clone(),
             aliases: config.alias.iter().cloned().collect(),
@@ -1658,6 +1708,7 @@ impl OneShotSession {
             d1_calibration,
             d1_lead,
             decision_contract: resolved_decision_contract,
+            tts_assets,
         })
     }
 
@@ -1880,12 +1931,7 @@ impl OneShotSession {
                     }
                 }
             } else {
-                Ok((
-                    self.active_provider.clone(),
-                    self.pool.clone(),
-                    None,
-                    None,
-                ))
+                Ok((self.active_provider.clone(), self.pool.clone(), None, None))
             }
         } else {
             Ok((
@@ -2085,8 +2131,11 @@ impl OneShotSession {
         let mut saw_fallback = false;
 
         for plan in planned {
-            let chunk: Vec<&tokenizers::Encoding> =
-                plan.indices.iter().map(|&idx| &all_encodings[idx]).collect();
+            let chunk: Vec<&tokenizers::Encoding> = plan
+                .indices
+                .iter()
+                .map(|&idx| &all_encodings[idx])
+                .collect();
             let mut chunk_out = Vec::with_capacity(chunk.len());
             self.run_chunk_adaptive(
                 &chunk,
@@ -2162,9 +2211,8 @@ impl OneShotSession {
             .filter(|&t| self.outputs_metadata.iter().any(|m| m.name == t))
             .collect();
 
-        let mut run_options = ort::session::RunOptions::new().map_err(|e| {
-            AppError::Inference(format!("Failed to create RunOptions: {}", e))
-        })?;
+        let mut run_options = ort::session::RunOptions::new()
+            .map_err(|e| AppError::Inference(format!("Failed to create RunOptions: {}", e)))?;
         // Release temporary BFCArena allocations back to CUDA/OS after each forward pass.
         let _ = run_options.set("memory.enable_memory_arena_shrinkage", "cpu:0;gpu:0");
 
@@ -2582,64 +2630,117 @@ impl OneShotSession {
                     profile,
                 );
 
-            let mut input_ids = Vec::with_capacity(batch_size * effective_seq_len);
-            let mut attention_mask = Vec::with_capacity(batch_size * effective_seq_len);
+                let mut input_ids = Vec::with_capacity(batch_size * effective_seq_len);
+                let mut attention_mask = Vec::with_capacity(batch_size * effective_seq_len);
 
-            for enc in chunk {
-                let ids = enc.get_ids();
-                let mask = enc.get_attention_mask();
-                for &id in ids.iter().take(effective_seq_len) {
-                    input_ids.push(id as i64);
+                for enc in chunk {
+                    let ids = enc.get_ids();
+                    let mask = enc.get_attention_mask();
+                    for &id in ids.iter().take(effective_seq_len) {
+                        input_ids.push(id as i64);
+                    }
+                    for _ in ids.len()..effective_seq_len {
+                        input_ids.push(0);
+                    }
+                    for &m in mask.iter().take(effective_seq_len) {
+                        attention_mask.push(m as i64);
+                    }
+                    for _ in mask.len()..effective_seq_len {
+                        attention_mask.push(0);
+                    }
                 }
-                for _ in ids.len()..effective_seq_len {
-                    input_ids.push(0);
-                }
-                for &m in mask.iter().take(effective_seq_len) {
-                    attention_mask.push(m as i64);
-                }
-                for _ in mask.len()..effective_seq_len {
-                    attention_mask.push(0);
-                }
-            }
 
-            let input_map = self.prepare_transformer_inputs(
-                batch_size,
-                effective_seq_len,
-                input_ids,
-                attention_mask,
-            )?;
+                let input_map = self.prepare_transformer_inputs(
+                    batch_size,
+                    effective_seq_len,
+                    input_ids,
+                    attention_mask,
+                )?;
 
-            let raw_outputs = self.infer_raw_on_pool(
-                pool,
-                input_map,
-                Some(&["sentence_embedding", "last_hidden_state"]),
-            )?;
+                let raw_outputs = self.infer_raw_on_pool(
+                    pool,
+                    input_map,
+                    Some(&["sentence_embedding", "last_hidden_state"]),
+                )?;
 
-            let output_val = raw_outputs
-                .get("sentence_embedding")
-                .or_else(|| raw_outputs.get("last_hidden_state"))
-                .or_else(|| raw_outputs.values().next())
-                .ok_or_else(|| {
-                    AppError::Inference("Model produced no output tensors".to_string())
-                })?;
+                let output_val = raw_outputs
+                    .get("sentence_embedding")
+                    .or_else(|| raw_outputs.get("last_hidden_state"))
+                    .or_else(|| raw_outputs.values().next())
+                    .ok_or_else(|| {
+                        AppError::Inference("Model produced no output tensors".to_string())
+                    })?;
 
-            let (shape, data): (Vec<i64>, Vec<f32>) =
-                if let Ok((s, d)) = output_val.try_extract_tensor::<f32>() {
-                    (s.to_vec(), d.to_vec())
-                } else if let Ok((s, d)) = output_val.try_extract_tensor::<f16>() {
-                    (s.to_vec(), d.iter().map(|&x| x.to_f32()).collect())
-                } else {
-                    return Err(AppError::Inference(
-                        "Failed to extract float or float16 tensor for embedding".to_string(),
-                    ));
-                };
+                let (shape, data): (Vec<i64>, Vec<f32>) =
+                    if let Ok((s, d)) = output_val.try_extract_tensor::<f32>() {
+                        (s.to_vec(), d.to_vec())
+                    } else if let Ok((s, d)) = output_val.try_extract_tensor::<f16>() {
+                        (s.to_vec(), d.iter().map(|&x| x.to_f32()).collect())
+                    } else {
+                        return Err(AppError::Inference(
+                            "Failed to extract float or float16 tensor for embedding".to_string(),
+                        ));
+                    };
 
-            if shape.len() == 3 {
-                let out_batch = shape[0] as usize;
-                let out_seq_len = shape[1] as usize;
-                let hidden_dim = shape[2] as usize;
+                if shape.len() == 3 {
+                    let out_batch = shape[0] as usize;
+                    let out_seq_len = shape[1] as usize;
+                    let hidden_dim = shape[2] as usize;
 
-                if out_seq_len == 1 {
+                    if out_seq_len == 1 {
+                        for b in 0..batch_size.min(out_batch) {
+                            let offset = b * hidden_dim;
+                            if offset + hidden_dim <= data.len() {
+                                let mut row = data[offset..offset + hidden_dim].to_vec();
+                                let norm: f32 = row.iter().map(|&x| x * x).sum::<f32>().sqrt();
+                                if norm > 0.0 {
+                                    for x in &mut row {
+                                        *x /= norm;
+                                    }
+                                }
+                                embeddings_out.push(row);
+                            }
+                        }
+                    } else {
+                        for b in 0..batch_size.min(out_batch) {
+                            let mut pooled = vec![0.0f32; hidden_dim];
+                            let mut valid_tokens = 0.0f32;
+                            let token_count = effective_seq_len.min(out_seq_len);
+
+                            for s in 0..token_count {
+                                let mask =
+                                    chunk[b].get_attention_mask().get(s).copied().unwrap_or(0)
+                                        as f32;
+                                if mask > 0.0 {
+                                    valid_tokens += 1.0;
+                                    let offset = (b * out_seq_len + s) * hidden_dim;
+                                    if offset + hidden_dim <= data.len() {
+                                        for h in 0..hidden_dim {
+                                            pooled[h] += data[offset + h];
+                                        }
+                                    }
+                                }
+                            }
+
+                            if valid_tokens > 0.0 {
+                                for h in 0..hidden_dim {
+                                    pooled[h] /= valid_tokens;
+                                }
+                            }
+
+                            let norm: f32 = pooled.iter().map(|&x| x * x).sum::<f32>().sqrt();
+                            if norm > 0.0 {
+                                for h in 0..hidden_dim {
+                                    pooled[h] /= norm;
+                                }
+                            }
+
+                            embeddings_out.push(pooled);
+                        }
+                    }
+                } else if shape.len() == 2 {
+                    let out_batch = shape[0] as usize;
+                    let hidden_dim = shape[1] as usize;
                     for b in 0..batch_size.min(out_batch) {
                         let offset = b * hidden_dim;
                         if offset + hidden_dim <= data.len() {
@@ -2654,66 +2755,15 @@ impl OneShotSession {
                         }
                     }
                 } else {
-                    for b in 0..batch_size.min(out_batch) {
-                        let mut pooled = vec![0.0f32; hidden_dim];
-                        let mut valid_tokens = 0.0f32;
-                        let token_count = effective_seq_len.min(out_seq_len);
-
-                        for s in 0..token_count {
-                            let mask =
-                                chunk[b].get_attention_mask().get(s).copied().unwrap_or(0) as f32;
-                            if mask > 0.0 {
-                                valid_tokens += 1.0;
-                                let offset = (b * out_seq_len + s) * hidden_dim;
-                                if offset + hidden_dim <= data.len() {
-                                    for h in 0..hidden_dim {
-                                        pooled[h] += data[offset + h];
-                                    }
-                                }
-                            }
-                        }
-
-                        if valid_tokens > 0.0 {
-                            for h in 0..hidden_dim {
-                                pooled[h] /= valid_tokens;
-                            }
-                        }
-
-                        let norm: f32 = pooled.iter().map(|&x| x * x).sum::<f32>().sqrt();
-                        if norm > 0.0 {
-                            for h in 0..hidden_dim {
-                                pooled[h] /= norm;
-                            }
-                        }
-
-                        embeddings_out.push(pooled);
-                    }
+                    return Err(AppError::Inference(format!(
+                        "Unexpected embedding output shape: {:?}",
+                        shape
+                    )));
                 }
-            } else if shape.len() == 2 {
-                let out_batch = shape[0] as usize;
-                let hidden_dim = shape[1] as usize;
-                for b in 0..batch_size.min(out_batch) {
-                    let offset = b * hidden_dim;
-                    if offset + hidden_dim <= data.len() {
-                        let mut row = data[offset..offset + hidden_dim].to_vec();
-                        let norm: f32 = row.iter().map(|&x| x * x).sum::<f32>().sqrt();
-                        if norm > 0.0 {
-                            for x in &mut row {
-                                *x /= norm;
-                            }
-                        }
-                        embeddings_out.push(row);
-                    }
-                }
-            } else {
-                return Err(AppError::Inference(format!(
-                    "Unexpected embedding output shape: {:?}",
-                    shape
-                )));
-            }
 
-            Ok(())
-        })
+                Ok(())
+            },
+        )
     }
 
     /// Returns `(embeddings, prompt_tokens, backend_that_ran)`.
@@ -2828,66 +2878,68 @@ impl OneShotSession {
                     profile,
                 );
 
-            let mut input_ids = Vec::with_capacity(batch_size * effective_seq_len);
-            let mut attention_mask = Vec::with_capacity(batch_size * effective_seq_len);
+                let mut input_ids = Vec::with_capacity(batch_size * effective_seq_len);
+                let mut attention_mask = Vec::with_capacity(batch_size * effective_seq_len);
 
-            for enc in chunk {
-                let ids = enc.get_ids();
-                let mask = enc.get_attention_mask();
-                for &id in ids.iter().take(effective_seq_len) {
-                    input_ids.push(id as i64);
+                for enc in chunk {
+                    let ids = enc.get_ids();
+                    let mask = enc.get_attention_mask();
+                    for &id in ids.iter().take(effective_seq_len) {
+                        input_ids.push(id as i64);
+                    }
+                    for _ in ids.len()..effective_seq_len {
+                        input_ids.push(0);
+                    }
+                    for &m in mask.iter().take(effective_seq_len) {
+                        attention_mask.push(m as i64);
+                    }
+                    for _ in mask.len()..effective_seq_len {
+                        attention_mask.push(0);
+                    }
                 }
-                for _ in ids.len()..effective_seq_len {
-                    input_ids.push(0);
-                }
-                for &m in mask.iter().take(effective_seq_len) {
-                    attention_mask.push(m as i64);
-                }
-                for _ in mask.len()..effective_seq_len {
-                    attention_mask.push(0);
-                }
-            }
 
-            let input_map = self.prepare_transformer_inputs(
-                batch_size,
-                effective_seq_len,
-                input_ids,
-                attention_mask,
-            )?;
+                let input_map = self.prepare_transformer_inputs(
+                    batch_size,
+                    effective_seq_len,
+                    input_ids,
+                    attention_mask,
+                )?;
 
-            let raw_outputs = self.infer_raw_on_pool(pool, input_map, Some(&["logits"]))?;
-            let output_val = raw_outputs
-                .get("logits")
-                .or_else(|| raw_outputs.values().next())
-                .ok_or_else(|| {
-                    AppError::Inference("Model produced no output tensors".to_string())
-                })?;
+                let raw_outputs = self.infer_raw_on_pool(pool, input_map, Some(&["logits"]))?;
+                let output_val = raw_outputs
+                    .get("logits")
+                    .or_else(|| raw_outputs.values().next())
+                    .ok_or_else(|| {
+                        AppError::Inference("Model produced no output tensors".to_string())
+                    })?;
 
-            let data: Vec<f32> = if let Ok((_shape, d)) = output_val.try_extract_tensor::<f32>() {
-                d.to_vec()
-            } else if let Ok((_shape, d)) = output_val.try_extract_tensor::<f16>() {
-                d.iter().map(|&x| x.to_f32()).collect()
-            } else {
-                return Err(AppError::Inference(
-                    "Failed to extract float or float16 scores for reranker".to_string(),
-                ));
-            };
-
-            let is_already_probability = self.outputs_metadata.iter().any(|m| {
-                m.name == "relevance_score" || m.name == "probabilities" || m.name == "scores"
-            });
-
-            for &val in data.iter().take(batch_size) {
-                let score = if is_already_probability {
-                    val.clamp(0.0, 1.0)
+                let data: Vec<f32> = if let Ok((_shape, d)) = output_val.try_extract_tensor::<f32>()
+                {
+                    d.to_vec()
+                } else if let Ok((_shape, d)) = output_val.try_extract_tensor::<f16>() {
+                    d.iter().map(|&x| x.to_f32()).collect()
                 } else {
-                    1.0 / (1.0 + (-val).exp())
+                    return Err(AppError::Inference(
+                        "Failed to extract float or float16 scores for reranker".to_string(),
+                    ));
                 };
-                scores_out.push(score);
-            }
 
-            Ok(())
-        })
+                let is_already_probability = self.outputs_metadata.iter().any(|m| {
+                    m.name == "relevance_score" || m.name == "probabilities" || m.name == "scores"
+                });
+
+                for &val in data.iter().take(batch_size) {
+                    let score = if is_already_probability {
+                        val.clamp(0.0, 1.0)
+                    } else {
+                        1.0 / (1.0 + (-val).exp())
+                    };
+                    scores_out.push(score);
+                }
+
+                Ok(())
+            },
+        )
     }
 
     /// Returns `(scores, prompt_tokens, backend_that_ran)`.
@@ -2923,8 +2975,7 @@ impl OneShotSession {
     pub fn supports_system_one(&self) -> bool {
         (self.decision_temperatures.is_some()
             || self.openjev.is_some()
-            || self.decision_contract
-                == crate::engine::task::DecisionContract::CandidateLogits
+            || self.decision_contract == crate::engine::task::DecisionContract::CandidateLogits
             || self.decision_contract == crate::engine::task::DecisionContract::D1)
             && self.tokenizer.is_some()
             && self
@@ -3124,7 +3175,9 @@ impl OneShotSession {
                 .map_err(|error| AppError::Tokenizer(format!("d1 tokenization failed: {error}")))?;
             let ids: Vec<i64> = encoding.get_ids().iter().map(|id| *id as i64).collect();
             if ids.is_empty() {
-                return Err(AppError::Unprocessable(format!("questions.{id} produced an empty d1 prompt")));
+                return Err(AppError::Unprocessable(format!(
+                    "questions.{id} produced an empty d1 prompt"
+                )));
             }
             let seq_len = ids.len();
             total_tokens += seq_len;
@@ -3139,7 +3192,10 @@ impl OneShotSession {
                 if is_i32 {
                     Tensor::from_array((
                         [1usize, seq_len],
-                        data.into_iter().map(|v| v as i32).collect::<Vec<_>>().into_boxed_slice(),
+                        data.into_iter()
+                            .map(|v| v as i32)
+                            .collect::<Vec<_>>()
+                            .into_boxed_slice(),
                     ))
                     .map_err(|e| AppError::Inference(e.to_string()))
                     .map(|t| t.into_dyn())
@@ -3151,16 +3207,22 @@ impl OneShotSession {
             };
 
             let mut inputs = HashMap::new();
-            inputs.insert("input_ids".to_string(), build_1d_int_tensor("input_ids", ids)?);
-            if self.inputs_metadata.iter().any(|input| input.name == "attention_mask") {
+            inputs.insert(
+                "input_ids".to_string(),
+                build_1d_int_tensor("input_ids", ids)?,
+            );
+            if self
+                .inputs_metadata
+                .iter()
+                .any(|input| input.name == "attention_mask")
+            {
                 inputs.insert(
                     "attention_mask".to_string(),
                     build_1d_int_tensor("attention_mask", vec![1i64; seq_len])?,
                 );
             }
 
-            let (_, run_pool, _, fallback_lease) =
-                self.resolve_chunk_route(1, seq_len.max(1))?;
+            let (_, run_pool, _, fallback_lease) = self.resolve_chunk_route(1, seq_len.max(1))?;
             let is_fallback = fallback_lease.is_some();
 
             let outputs = match self.infer_raw_on_pool(&run_pool, inputs, Some(&[output_name])) {
@@ -3183,9 +3245,9 @@ impl OneShotSession {
             let token_ids = |texts: &[String]| -> Result<Vec<u32>, AppError> {
                 let mut seen = std::collections::HashSet::new();
                 texts.iter().try_fold(Vec::new(), |mut out, text| {
-                    let encoded = tokenizer
-                        .encode(text.as_str(), false)
-                        .map_err(|error| AppError::Tokenizer(format!("d1 readout tokenization failed: {error}")))?;
+                    let encoded = tokenizer.encode(text.as_str(), false).map_err(|error| {
+                        AppError::Tokenizer(format!("d1 readout tokenization failed: {error}"))
+                    })?;
                     if encoded.get_ids().len() == 1 {
                         let tid = encoded.get_ids()[0];
                         if seen.insert(tid) {
@@ -3215,21 +3277,26 @@ impl OneShotSession {
                     "d1 tokenizer has no single-token readout for question '{id}'"
                 )));
             }
-            let slice_bounds = |shape: &[i64], buf_len: usize| -> Result<(usize, usize), AppError> {
-                match shape {
-                    [1, v] if *v > 0 && (*v as usize) <= buf_len => Ok((0, *v as usize)),
-                    [1, s, v] if *s > 0 && *v > 0 => {
-                        let v_usize = *v as usize;
-                        let start = (*s as usize - 1) * v_usize;
-                        let end = start + v_usize;
-                        if end > buf_len {
-                            return Err(AppError::Inference(format!("Truncated d1 logits buffer for '{id}'")));
+            let slice_bounds =
+                |shape: &[i64], buf_len: usize| -> Result<(usize, usize), AppError> {
+                    match shape {
+                        [1, v] if *v > 0 && (*v as usize) <= buf_len => Ok((0, *v as usize)),
+                        [1, s, v] if *s > 0 && *v > 0 => {
+                            let v_usize = *v as usize;
+                            let start = (*s as usize - 1) * v_usize;
+                            let end = start + v_usize;
+                            if end > buf_len {
+                                return Err(AppError::Inference(format!(
+                                    "Truncated d1 logits buffer for '{id}'"
+                                )));
+                            }
+                            Ok((start, end))
                         }
-                        Ok((start, end))
+                        _ => Err(AppError::Inference(format!(
+                            "Unexpected d1 logits shape: {shape:?}"
+                        ))),
                     }
-                    _ => Err(AppError::Inference(format!("Unexpected d1 logits shape: {shape:?}"))),
-                }
-            };
+                };
             let scores: Vec<f32> = if let Ok((shape, values)) = output.try_extract_tensor::<f32>() {
                 let (start, end) = slice_bounds(&shape, values.len())?;
                 let logits = &values[start..end];
@@ -3255,10 +3322,14 @@ impl OneShotSession {
                     })
                     .collect()
             } else {
-                return Err(AppError::Inference("d1 logits must be FP32 or FP16".to_string()));
+                return Err(AppError::Inference(
+                    "d1 logits must be FP32 or FP16".to_string(),
+                ));
             };
             if scores.is_empty() || scores.iter().any(|score| !score.is_finite()) {
-                return Err(AppError::Inference(format!("Invalid d1 readout logits for '{id}'")));
+                return Err(AppError::Inference(format!(
+                    "Invalid d1 readout logits for '{id}'"
+                )));
             }
             let temperature = self
                 .d1_calibration
@@ -3268,10 +3339,12 @@ impl OneShotSession {
             let probabilities = s1::calibrated_probabilities(&scores, temperature);
             let option_ids = match question {
                 s1::SystemOneQuestion::Noul { .. } => vec!["false".into(), "true".into()],
-                s1::SystemOneQuestion::Score { criteria, .. } =>
-                    (0..criteria.len()).map(|index| index.to_string()).collect(),
-                s1::SystemOneQuestion::Choice { criteria, .. } =>
-                    criteria.keys().cloned().collect(),
+                s1::SystemOneQuestion::Score { criteria, .. } => {
+                    (0..criteria.len()).map(|index| index.to_string()).collect()
+                }
+                s1::SystemOneQuestion::Choice { criteria, .. } => {
+                    criteria.keys().cloned().collect()
+                }
             };
             let answer = s1::answer_question_openjev(id, question, &option_ids, &probabilities)?;
             answers.insert(id.clone(), answer);
@@ -3514,6 +3587,199 @@ impl OneShotSession {
         Ok((answers, total_tokens))
     }
 
+    pub fn available_voices(&self) -> Vec<String> {
+        self.tts_assets
+            .as_ref()
+            .map(|a| a.available_voices())
+            .unwrap_or_default()
+    }
+
+    /// Generic single-pass text-to-speech synthesis driven by ONNX I/O introspection
+    /// and companion `TtsAssets` (`tokenizer.json`, optional `voices/*.bin`, optional `lexicon*.txt`).
+    pub fn synthesize_speech(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        speed: f32,
+    ) -> Result<(Vec<f32>, u32, usize), AppError> {
+        let tokenizer = self.tokenizer.as_ref().ok_or_else(|| {
+            AppError::Tokenizer(format!(
+                "TTS model '{}' does not have an active tokenizer.json.",
+                self.name
+            ))
+        })?;
+        let tts_assets = self.tts_assets.as_ref().ok_or_else(|| {
+            AppError::InvalidInput(format!(
+                "Model '{}' is not configured or detected as a TTS model.",
+                self.name
+            ))
+        })?;
+
+        let resolved_voice = tts_assets.resolve_voice(voice)?;
+        let speed = speed.clamp(0.25, 4.0);
+        let max_tokens = tts_assets.max_tokens.max(32);
+        // Keep raw text chunks conservative so phoneme expansion stays within max_tokens.
+        let max_chars = (max_tokens / 2).clamp(48, 220);
+        let chunks = crate::engine::tts::split_text_chunks(text, max_chars);
+        if chunks.is_empty() {
+            return Err(AppError::InvalidInput(
+                "Input text for speech synthesis must not be empty.".into(),
+            ));
+        }
+
+        let mut all_samples: Vec<f32> = Vec::new();
+        let mut total_tokens: usize = 0;
+        let pause_samples = (tts_assets.sample_rate as usize * 80) / 1000;
+
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            let prepared = tts_assets.prepare_text(chunk);
+            if prepared.is_empty() {
+                continue;
+            }
+            let encoding = tokenizer
+                .encode(prepared.as_str(), true)
+                .map_err(|e| AppError::Tokenizer(format!("TTS tokenization error: {}", e)))?;
+            let mut ids: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            if ids.len() > max_tokens + 2 {
+                let last = *ids.last().unwrap_or(&0);
+                ids.truncate(max_tokens + 1);
+                ids.push(last);
+            }
+            let seq_len = ids.len();
+            total_tokens += seq_len;
+
+            let mut input_map: HashMap<String, DynValue> = HashMap::new();
+            for meta in &self.inputs_metadata {
+                let lower = meta.name.to_ascii_lowercase();
+                if lower == "input_ids" || lower == "tokens" || lower == "input" {
+                    let is_i32 = meta.datatype.contains("INT32");
+                    let val = if meta.shape.len() <= 1 {
+                        if is_i32 {
+                            let v: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
+                            Tensor::from_array(([seq_len], v.into_boxed_slice()))
+                                .map_err(|e| AppError::Inference(e.to_string()))?
+                                .into_dyn()
+                        } else {
+                            Tensor::from_array(([seq_len], ids.clone().into_boxed_slice()))
+                                .map_err(|e| AppError::Inference(e.to_string()))?
+                                .into_dyn()
+                        }
+                    } else if is_i32 {
+                        let v: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
+                        Tensor::from_array(([1, seq_len], v.into_boxed_slice()))
+                            .map_err(|e| AppError::Inference(e.to_string()))?
+                            .into_dyn()
+                    } else {
+                        Tensor::from_array(([1, seq_len], ids.clone().into_boxed_slice()))
+                            .map_err(|e| AppError::Inference(e.to_string()))?
+                            .into_dyn()
+                    };
+                    input_map.insert(meta.name.clone(), val);
+                } else if lower == "input_lengths" || lower == "lengths" {
+                    let val = Tensor::from_array(([1], vec![seq_len as i64].into_boxed_slice()))
+                        .map_err(|e| AppError::Inference(e.to_string()))?
+                        .into_dyn();
+                    input_map.insert(meta.name.clone(), val);
+                } else if lower == "style"
+                    || lower == "style_vector"
+                    || lower == "speaker_embedding"
+                {
+                    let style_dim =
+                        meta.shape.last().copied().filter(|&d| d > 0).unwrap_or(256) as usize;
+                    let voice_name = resolved_voice.as_deref().ok_or_else(|| {
+                        AppError::InvalidInput(format!(
+                            "TTS model '{}' requires a '{}' input, but no voice embeddings were found in voices/*.bin.",
+                            self.name, meta.name
+                        ))
+                    })?;
+                    let style_vec = tts_assets.load_voice_embedding(
+                        voice_name,
+                        seq_len.saturating_sub(2),
+                        style_dim,
+                    )?;
+                    let val = if meta.shape.len() <= 1 {
+                        Tensor::from_array(([style_dim], style_vec.into_boxed_slice()))
+                            .map_err(|e| AppError::Inference(e.to_string()))?
+                            .into_dyn()
+                    } else {
+                        Tensor::from_array(([1, style_dim], style_vec.into_boxed_slice()))
+                            .map_err(|e| AppError::Inference(e.to_string()))?
+                            .into_dyn()
+                    };
+                    input_map.insert(meta.name.clone(), val);
+                } else if lower == "sid" || lower == "speaker_id" {
+                    let sid: i64 = resolved_voice
+                        .as_deref()
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let val = Tensor::from_array(([1], vec![sid].into_boxed_slice()))
+                        .map_err(|e| AppError::Inference(e.to_string()))?
+                        .into_dyn();
+                    input_map.insert(meta.name.clone(), val);
+                } else if lower == "speed" {
+                    let val = if meta.shape.is_empty() {
+                        Tensor::from_array(([0usize; 0], vec![speed].into_boxed_slice()))
+                            .map_err(|e| AppError::Inference(e.to_string()))?
+                            .into_dyn()
+                    } else {
+                        Tensor::from_array(([1], vec![speed].into_boxed_slice()))
+                            .map_err(|e| AppError::Inference(e.to_string()))?
+                            .into_dyn()
+                    };
+                    input_map.insert(meta.name.clone(), val);
+                } else if lower == "scales" {
+                    let scales = vec![0.667_f32, 1.0_f32 / speed, 0.8_f32];
+                    let val = Tensor::from_array(([3], scales.into_boxed_slice()))
+                        .map_err(|e| AppError::Inference(e.to_string()))?
+                        .into_dyn();
+                    input_map.insert(meta.name.clone(), val);
+                }
+            }
+
+            let outputs = self.infer_raw(input_map)?;
+            let audio_val = outputs
+                .get("waveform")
+                .or_else(|| outputs.get("audio"))
+                .or_else(|| outputs.get("wav"))
+                .or_else(|| outputs.get("output"))
+                .or_else(|| outputs.values().next())
+                .ok_or_else(|| {
+                    AppError::Inference(format!(
+                        "TTS model '{}' produced no output tensors.",
+                        self.name
+                    ))
+                })?;
+
+            let samples: Vec<f32> = if let Ok((_shape, d)) = audio_val.try_extract_tensor::<f32>() {
+                d.to_vec()
+            } else if let Ok((_shape, d)) = audio_val.try_extract_tensor::<f16>() {
+                d.iter().map(|&x| x.to_f32()).collect()
+            } else {
+                return Err(AppError::Inference(format!(
+                    "TTS model '{}' audio output is neither float32 nor float16.",
+                    self.name
+                )));
+            };
+
+            if chunk_idx > 0 && !all_samples.is_empty() && !samples.is_empty() {
+                all_samples.resize(all_samples.len() + pause_samples, 0.0);
+            }
+            all_samples.extend_from_slice(&samples);
+        }
+
+        if all_samples.is_empty() {
+            return Err(AppError::Inference(format!(
+                "TTS model '{}' synthesized 0 audio samples for input.",
+                self.name
+            )));
+        }
+
+        Ok((all_samples, tts_assets.sample_rate, total_tokens))
+    }
+
     pub fn transcribe_audio(
         &self,
         pcm_samples: &[f32],
@@ -3717,9 +3983,8 @@ pub struct ModelEngine {
     embed_batcher: std::sync::OnceLock<
         crate::engine::batcher::Batcher<EncodingBatchJob, (Vec<Vec<f32>>, String)>,
     >,
-    rerank_batcher: std::sync::OnceLock<
-        crate::engine::batcher::Batcher<EncodingBatchJob, (Vec<f32>, String)>,
-    >,
+    rerank_batcher:
+        std::sync::OnceLock<crate::engine::batcher::Batcher<EncodingBatchJob, (Vec<f32>, String)>>,
 }
 
 /// Backward-compatible alias for ModelSession
@@ -4085,6 +4350,19 @@ impl ModelEngine {
         documents: &[String],
     ) -> Result<(Vec<f32>, usize, String), AppError> {
         self.session.rerank_documents(query, documents)
+    }
+
+    pub fn available_voices(&self) -> Vec<String> {
+        self.session.available_voices()
+    }
+
+    pub fn synthesize_speech(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        speed: f32,
+    ) -> Result<(Vec<f32>, u32, usize), AppError> {
+        self.session.synthesize_speech(text, voice, speed)
     }
 
     pub fn transcribe_audio(

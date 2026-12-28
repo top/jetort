@@ -1175,9 +1175,7 @@ pub fn configure_builder_for_provider_with_precision(
             {
                 info!(model = %config.name, "Configuring CoreML Execution Provider...");
                 let coreml = ort::ep::CoreML::default();
-                return Ok(
-                    builder.with_execution_providers([coreml.build().error_on_failure()])?,
-                );
+                return Ok(builder.with_execution_providers([coreml.build().error_on_failure()])?);
             }
             #[cfg(not(feature = "coreml"))]
             {
@@ -1342,7 +1340,10 @@ mod tests {
         let current = super::current_trt_manifest(&model, cache, "FP16", "p").unwrap();
         super::write_trt_manifest(cache, &current).unwrap();
         assert!(trt_cache_is_current(cache, &current));
-        assert!(!super::trt_cache_is_ready(cache, &current), "no ctx.onnx yet");
+        assert!(
+            !super::trt_cache_is_ready(cache, &current),
+            "no ctx.onnx yet"
+        );
         std::fs::write(super::trt_ctx_model_path(cache), b"ctx").unwrap();
         assert!(super::trt_cache_is_ready(cache, &current));
         // Unchanged graph file: the stored hash is reused instead of re-hashing.

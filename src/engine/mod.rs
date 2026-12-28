@@ -12,6 +12,7 @@ pub mod session;
 pub mod session_pool;
 pub mod task;
 pub mod timings;
+pub mod tts;
 
 pub use audio::*;
 pub use hf::*;
@@ -24,4 +25,4 @@ pub use session::*;
 pub use session_pool::*;
 pub use task::*;
 pub use timings::*;
-
+pub use tts::*;

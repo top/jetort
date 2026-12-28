@@ -57,39 +57,34 @@ impl ModelEntry {
         // dominated by the serialized engine rather than the source ONNX
         // bundle. This matters for large external-data graphs such as d1.
         let estimated_memory_mb = cached_engine_bytes(&config)
-            .map(|bytes| {
-                (bytes.div_ceil(1024 * 1024) as usize)
-                    .saturating_mul(3)
-                    / 2
-                    + 256
-            })
+            .map(|bytes| (bytes.div_ceil(1024 * 1024) as usize).saturating_mul(3) / 2 + 256)
             .unwrap_or_else(|| {
-        // An ONNX graph may keep weights in a sibling `<file>.data` blob. In
-        // that layout count only the graph and its data blob: the directory
-        // can also contain another precision, tokenizer, or source checkpoint.
-        // For multi-file external data without a single sidecar, retain the
-        // directory fallback because those files are the graph's weight set.
-        resolve_model_and_tokenizer_path(&config)
-            .ok()
-            .map(|(path, _)| {
-                let sidecar = std::path::PathBuf::from(format!("{}.data", path.display()));
-                let total_bytes = if sidecar.is_file() {
-                    path.metadata().map(|meta| meta.len()).unwrap_or(0)
-                        + sidecar.metadata().map(|meta| meta.len()).unwrap_or(0)
-                } else {
-                    path.parent()
-                        .and_then(|dir| std::fs::read_dir(dir).ok())
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|entry| entry.ok()?.metadata().ok())
-                        .filter(|meta| meta.is_file())
-                        .map(|meta| meta.len())
-                        .sum()
-                };
-                let file_mb = total_bytes.div_ceil(1024 * 1024) as usize;
-                file_mb.saturating_mul(3) / 2 + 256
-            })
-            .unwrap_or(512)
+                // An ONNX graph may keep weights in a sibling `<file>.data` blob. In
+                // that layout count only the graph and its data blob: the directory
+                // can also contain another precision, tokenizer, or source checkpoint.
+                // For multi-file external data without a single sidecar, retain the
+                // directory fallback because those files are the graph's weight set.
+                resolve_model_and_tokenizer_path(&config)
+                    .ok()
+                    .map(|(path, _)| {
+                        let sidecar = std::path::PathBuf::from(format!("{}.data", path.display()));
+                        let total_bytes = if sidecar.is_file() {
+                            path.metadata().map(|meta| meta.len()).unwrap_or(0)
+                                + sidecar.metadata().map(|meta| meta.len()).unwrap_or(0)
+                        } else {
+                            path.parent()
+                                .and_then(|dir| std::fs::read_dir(dir).ok())
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|entry| entry.ok()?.metadata().ok())
+                                .filter(|meta| meta.is_file())
+                                .map(|meta| meta.len())
+                                .sum()
+                        };
+                        let file_mb = total_bytes.div_ceil(1024 * 1024) as usize;
+                        file_mb.saturating_mul(3) / 2 + 256
+                    })
+                    .unwrap_or(512)
             });
         let task = classify_configured_model(&config);
         Self {
@@ -181,7 +176,9 @@ impl Deref for ModelLease {
 impl Drop for ModelLease {
     fn drop(&mut self) {
         let previous = self.entry.active_requests.fetch_sub(1, Ordering::AcqRel);
-        self.entry.last_access.store(now_millis(), Ordering::Relaxed);
+        self.entry
+            .last_access
+            .store(now_millis(), Ordering::Relaxed);
         if previous == 1 {
             let mut runtime = self.entry.runtime.lock().expect("model runtime poisoned");
             if runtime.state == ModelState::Unloading {
@@ -759,13 +756,14 @@ mod tests {
         let model = dir.join("model.onnx");
         std::fs::write(&model, vec![0u8; 1024]).unwrap();
         std::fs::write(format!("{}.data", model.display()), vec![0u8; 2048]).unwrap();
-        std::fs::write(dir.join("other_precision.onnx"), vec![0u8; 32 * 1024 * 1024]).unwrap();
-
-        let config: ModelConfig = serde_yaml::from_str(&format!(
-            "name: estimate\npath: {}\n",
-            model.display()
-        ))
+        std::fs::write(
+            dir.join("other_precision.onnx"),
+            vec![0u8; 32 * 1024 * 1024],
+        )
         .unwrap();
+
+        let config: ModelConfig =
+            serde_yaml::from_str(&format!("name: estimate\npath: {}\n", model.display())).unwrap();
         let entry = ModelEntry::new(config);
         assert_eq!(entry.estimated_memory_mb, 257);
         let _ = std::fs::remove_dir_all(dir);

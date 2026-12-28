@@ -310,7 +310,10 @@ pub fn d1_prompt_with_lead(
         ),
     };
     let mut body = match question {
-        SystemOneQuestion::Choice { instructions, criteria } => {
+        SystemOneQuestion::Choice {
+            instructions,
+            criteria,
+        } => {
             let mut lines = Vec::with_capacity(criteria.len());
             for ((label, description), code) in criteria.iter().zip(aliases) {
                 let text = if description.is_null() {
@@ -326,7 +329,10 @@ pub fn d1_prompt_with_lead(
                 lines.join("\n")
             )
         }
-        SystemOneQuestion::Noul { instructions, criteria } => {
+        SystemOneQuestion::Noul {
+            instructions,
+            criteria,
+        } => {
             let mut text = d1_text(instructions);
             if let Some(criteria) = criteria {
                 if !criteria.true_value.is_null() {
@@ -338,7 +344,10 @@ pub fn d1_prompt_with_lead(
             }
             format!("{text}\n\nReply with yes or no only.")
         }
-        SystemOneQuestion::Score { instructions, criteria } => {
+        SystemOneQuestion::Score {
+            instructions,
+            criteria,
+        } => {
             let legend = criteria
                 .iter()
                 .enumerate()
@@ -821,13 +830,7 @@ mod tests {
             "<|startoftext|><|im_start|>user\nSystem is down.\n\n\nQUESTION:\nIs this urgent?\n\nReply with yes or no only.<|im_end|>\n<|im_start|>assistant\n<think></think>"
         );
 
-        let null_prompt = d1_prompt_with_lead(
-            &Value::Null,
-            &q,
-            &[],
-            "",
-            "<think></think>",
-        );
+        let null_prompt = d1_prompt_with_lead(&Value::Null, &q, &[], "", "<think></think>");
         assert_eq!(
             null_prompt,
             "<|im_start|>user\nIs this urgent?\n\nReply with yes or no only.<|im_end|>\n<|im_start|>assistant\n<think></think>"

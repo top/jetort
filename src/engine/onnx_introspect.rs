@@ -811,6 +811,8 @@ pub fn introspect_onnx_inputs(path: &Path) -> std::io::Result<Vec<OnnxInputTenso
         alias: None,
         load_on_startup: true,
         tokenizer_path: None,
+        sample_rate: None,
+        default_voice: None,
         providers: vec!["auto".to_string()],
         pad_seq_len: None,
         max_batch_size: 1,

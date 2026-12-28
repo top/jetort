@@ -1,11 +1,11 @@
 use crate::config::ModelConfig;
 use crate::engine::registry::ModelRegistry;
-use crate::engine::timings::{self, OneShotTimings, TranscriptionTimings};
+use crate::engine::timings::{self, OneShotTimings, SpeechTimings, TranscriptionTimings};
 use crate::error::AppError;
 use crate::protocol::kserve_v2::{ModelMetadataResponse, ServerLiveResponse, ServerReadyResponse};
 use crate::protocol::openai_v1::{
     EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, ModelCard,
-    ModelListResponse, RerankRequest, RerankResponse, RerankResult,
+    ModelListResponse, RerankRequest, RerankResponse, RerankResult, SpeechRequest,
 };
 use axum::{
     body::Body,
@@ -21,9 +21,7 @@ pub async fn live_check() -> Json<ServerLiveResponse> {
     Json(ServerLiveResponse { live: true })
 }
 
-pub async fn memory_check(
-    State(registry): State<ModelRegistry>,
-) -> Json<serde_json::Value> {
+pub async fn memory_check(State(registry): State<ModelRegistry>) -> Json<serde_json::Value> {
     let snap = crate::engine::memory::get_memory_snapshot();
     let models = registry.model_metrics_reports().await;
     let mut obj = serde_json::to_value(&snap).unwrap_or_else(|_| serde_json::json!({}));
@@ -38,17 +36,17 @@ pub async fn memory_check(
 
 pub async fn prometheus_metrics(
     State(registry): State<ModelRegistry>,
-) -> (
-    [(axum::http::header::HeaderName, &'static str); 1],
-    String,
-) {
+) -> ([(axum::http::header::HeaderName, &'static str); 1], String) {
     let snap = crate::engine::memory::get_memory_snapshot();
     let reports = registry.model_metrics_reports().await;
     let mut out = String::with_capacity(2048);
 
     out.push_str("# HELP jetort_process_rss_mb Process resident set size in MiB.\n");
     out.push_str("# TYPE jetort_process_rss_mb gauge\n");
-    out.push_str(&format!("jetort_process_rss_mb {:.3}\n", snap.process_rss_mb));
+    out.push_str(&format!(
+        "jetort_process_rss_mb {:.3}\n",
+        snap.process_rss_mb
+    ));
     out.push_str("# HELP jetort_system_available_mb System available memory in MiB.\n");
     out.push_str("# TYPE jetort_system_available_mb gauge\n");
     out.push_str(&format!(
@@ -76,7 +74,11 @@ pub async fn prometheus_metrics(
             );
             out.push_str("# TYPE jetort_model_fallback_active gauge\n");
         }
-        let active = if report.fallback_active.is_some() { 1 } else { 0 };
+        let active = if report.fallback_active.is_some() {
+            1
+        } else {
+            0
+        };
         let fb = escape_prom_label(report.fallback_active.as_deref().unwrap_or("none"));
         out.push_str(&format!(
             "jetort_model_fallback_active{{model=\"{model}\",provider=\"{provider}\",fallback=\"{fb}\"}} {active}\n"
@@ -93,7 +95,9 @@ pub async fn prometheus_metrics(
 }
 
 fn escape_prom_label(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 pub async fn ready_check(
@@ -318,9 +322,8 @@ pub async fn openai_embeddings(
     let texts = request.input.into_vec();
     let text_count = texts.len();
 
-    let (raw_embeddings, prompt_tokens, backend, truncated_items) = session
-        .embed_texts_batched(texts, request.truncate)
-        .await?;
+    let (raw_embeddings, prompt_tokens, backend, truncated_items) =
+        session.embed_texts_batched(texts, request.truncate).await?;
     timings::log_one_shot(&OneShotTimings {
         task: "embedding".into(),
         model: request.model.clone(),
@@ -619,6 +622,110 @@ pub async fn audio_transcriptions(
 }
 
 // Model Repository Lifecycle Management
+// OpenAI-compatible Audio Speech (/v1/audio/speech) for single-pass non-autoregressive TTS
+pub async fn audio_speech(
+    State(registry): State<ModelRegistry>,
+    Json(req): Json<SpeechRequest>,
+) -> Result<Response, AppError> {
+    if req.input.trim().is_empty() {
+        return Err(AppError::InvalidInput(
+            "Input text for /v1/audio/speech must not be empty.".into(),
+        ));
+    }
+
+    let speed = req.speed.unwrap_or(1.0);
+    if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
+        return Err(AppError::InvalidInput(format!(
+            "Invalid speed {}: must be within [0.25, 4.0].",
+            speed
+        )));
+    }
+
+    let format = req
+        .response_format
+        .as_deref()
+        .unwrap_or("wav")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(format.as_str(), "wav" | "pcm" | "f32le" | "float") {
+        return Err(AppError::InvalidInput(format!(
+            "Unsupported response_format '{}'. Supported formats: wav, pcm, f32le.",
+            format
+        )));
+    }
+
+    let model = if req.model.trim().is_empty() {
+        "tts-1".to_string()
+    } else {
+        req.model.clone()
+    };
+
+    let session = registry.acquire_model(&model).await?;
+    let started = Instant::now();
+    let queue_started = Instant::now();
+    let _permit = session.acquire_permit().await?;
+    let queue_ms = queue_started.elapsed().as_secs_f64() * 1000.0;
+
+    let backend = session.active_provider().to_string();
+    let input_text = req.input;
+    let voice = req.voice;
+
+    let (samples, sample_rate, input_tokens): (Vec<f32>, u32, usize) = {
+        let task = tokio::task::spawn_blocking(move || {
+            session.synthesize_speech(&input_text, voice.as_deref(), speed)
+        });
+        task.await
+            .map_err(|e| AppError::Internal(format!("Speech synthesis task join error: {}", e)))??
+    };
+
+    let audio_seconds = samples.len() as f64 / sample_rate.max(1) as f64;
+    let eval_ms = started.elapsed().as_secs_f64() * 1000.0;
+    timings::log_speech(&SpeechTimings {
+        task: "speech".into(),
+        model,
+        backend,
+        audio_seconds,
+        input_tokens,
+        eval_ms,
+        queue_ms,
+    });
+
+    let (content_type, body_bytes) = match format.as_str() {
+        "pcm" => ("audio/pcm", crate::engine::tts::encode_pcm16(&samples)),
+        "f32le" | "float" => (
+            "application/octet-stream",
+            samples
+                .iter()
+                .flat_map(|s| {
+                    let v = if s.is_finite() {
+                        s.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    v.to_le_bytes()
+                })
+                .collect::<Vec<u8>>(),
+        ),
+        _ => (
+            "audio/wav",
+            crate::engine::tts::encode_wav_pcm16(&samples, sample_rate),
+        ),
+    };
+
+    let mut builder = Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, content_type)
+        .header("X-Audio-Sample-Rate", sample_rate.to_string())
+        .header("X-Audio-Duration-Seconds", format!("{audio_seconds:.3}"));
+    if format == "wav" {
+        builder = builder.header(
+            axum::http::header::CONTENT_DISPOSITION,
+            "inline; filename=\"speech.wav\"",
+        );
+    }
+
+    Ok(builder.body(Body::from(body_bytes)).unwrap())
+}
+
 pub async fn model_load(
     Path(model_name): Path<String>,
     State(registry): State<ModelRegistry>,

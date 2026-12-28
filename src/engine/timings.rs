@@ -74,6 +74,35 @@ pub fn log_transcription(t: &TranscriptionTimings) {
     tracing::info!("{line}");
 }
 
+/// Text-to-speech synthesis timing.
+#[derive(Debug, Clone)]
+pub struct SpeechTimings {
+    pub task: String,
+    pub model: String,
+    pub backend: String,
+    pub audio_seconds: f64,
+    pub input_tokens: usize,
+    pub eval_ms: f64,
+    pub queue_ms: f64,
+}
+
+pub fn format_speech(t: &SpeechTimings) -> String {
+    let rtf = if t.audio_seconds > 0.0 {
+        (t.eval_ms / 1000.0) / t.audio_seconds
+    } else {
+        0.0
+    };
+    format!(
+        "print_timings: task={} model={} backend={} audio_s={:.2} input={} eval_ms={:.2} realtime_factor={:.3} queue_ms={:.2}",
+        t.task, t.model, t.backend, t.audio_seconds, t.input_tokens, t.eval_ms, rtf, t.queue_ms
+    )
+}
+
+pub fn log_speech(t: &SpeechTimings) {
+    let line = format_speech(t);
+    tracing::info!("{line}");
+}
+
 /// Convenience: build one-shot timings from wall clocks.
 pub fn one_shot_from_clocks(
     task: &str,
