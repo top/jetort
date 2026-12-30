@@ -93,7 +93,7 @@ impl IntoResponse for AppError {
             tracing::error!(
                 status = %status,
                 error = %self,
-                "Request processing failed with 500 Internal Server Error"
+                "Request failed"
             );
         } else if status.is_client_error() {
             tracing::warn!(

@@ -165,6 +165,17 @@ fn resample_linear(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     resampled
 }
 
+/// Shifts and scales a waveform to zero mean and unit variance.
+pub fn standardize(samples: &mut [f32]) {
+    let count = samples.len().max(1) as f64;
+    let mean = samples.iter().map(|&x| f64::from(x)).sum::<f64>() / count;
+    let square = |x: &f32| (f64::from(*x) - mean).powi(2);
+    let deviation = (samples.iter().map(square).sum::<f64>() / count + 1e-7).sqrt();
+    for sample in samples {
+        *sample = ((f64::from(*sample) - mean) / deviation) as f32;
+    }
+}
+
 pub const MEL_BINS: usize = 80;
 const FRAME_LEN: usize = 400; // 25 ms at 16 kHz
 const FRAME_STEP: usize = 160; // 10 ms
@@ -353,6 +364,17 @@ mod tests {
         for rate in [0, 1, 1_000_000] {
             assert!(decode_audio_to_pcm(&create_synthetic_wav_bytes(1600, rate)).is_err());
         }
+    }
+
+    #[test]
+    fn standardizing_survives_silence_and_nothing() {
+        let mut samples = [1.0, 3.0];
+        standardize(&mut samples);
+        assert!((samples[0] + 1.0).abs() < 1e-3 && (samples[1] - 1.0).abs() < 1e-3);
+        let mut silence = [0.5; 4];
+        standardize(&mut silence);
+        assert_eq!(silence, [0.0; 4]);
+        standardize(&mut []);
     }
 
     /// Reference values from `kaldi-native-fbank` 1.x with dither off and a Hamming window.

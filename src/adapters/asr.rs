@@ -21,6 +21,8 @@ pub struct Ctc {
     /// Extra one-element inputs, by name.
     extras: Vec<String>,
     output: String,
+    /// The model expects waveforms with zero mean and unit variance.
+    normalize: bool,
     /// The model's `config.json`, or null.
     settings: serde_json::Value,
 }
@@ -33,6 +35,8 @@ impl Ctc {
             .first()
             .ok_or_else(|| AppError::Config(format!("Model '{}' has no inputs", model.name())))?;
         let settings = read_json(&model.dir.join("config.json")).unwrap_or_default();
+        let normalize = read_json(&model.dir.join("preprocessor_config.json"))
+            .is_some_and(|c| c["do_normalize"] == true);
         let blank = match settings["blank_token_id"].as_u64() {
             Some(id) => id as usize,
             None => ["<blk>", "<blank>", "<pad>", "[PAD]"]
@@ -51,6 +55,7 @@ impl Ctc {
             output: graph.pick_output(&["logprobs", "logits", "ctc_logits"])?,
             vocabulary,
             blank,
+            normalize,
             settings,
         })
     }
@@ -89,7 +94,11 @@ impl Adapter for Ctc {
                 frames,
             )
         } else {
-            let waveform = Tensor::new(vec![1, samples.len()], Data::F32(samples.clone()))?;
+            let mut waveform = samples.clone();
+            if self.normalize {
+                audio::standardize(&mut waveform);
+            }
+            let waveform = Tensor::new(vec![1, samples.len()], Data::F32(waveform))?;
             (waveform, samples.len().div_ceil(160))
         };
         // Too short for a single frame: nothing was said.
