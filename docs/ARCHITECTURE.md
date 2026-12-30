@@ -57,10 +57,12 @@ HTTP → api 解析成 TaskInput
 
 一个 `Item` 是**批大小为 1** 的一次前向。适配器通过它告诉引擎能不能合批，引擎不猜：
 
-- `with_padded(name, tensor)`：第 1 轴是序列轴，可以补零。用它就等于**承诺**：图会用 mask 忽略补零，并且每个 item 返回一行。这样的 item 会与其他请求合批。
+- `with_padded(name, tensor, side)`：第 1 轴是序列轴，可以在 `side` 一侧补零。用它就等于**承诺**：图会用 mask 忽略这一侧的补零，并且每个 item 返回一行。这样的 item 会与其他请求合批。
 - `with(name, tensor)`：形状必须原样送进去。只有这种输入的 item 单独运行。
 
-承诺错了不会报错，只会让结果悄悄变差。拿不准就用 `with`。
+补哪一侧取决于图从哪里读答案：从**最后一个位置**读的图（例如 Qwen3-Reranker）必须用 `Pad::Start`，否则读到的是补零的位置。
+
+承诺错了不会报错，只会让结果悄悄变差，这在 Qwen3-Reranker 上真实发生过。接新模型时，必须把结果和**不经过 jetort、不补零、单条运行**的 ONNX Runtime 结果对数值。拿不准就用 `with`。
 
 ### `Adapter`：扩展点（`src/adapters/mod.rs`）
 
@@ -134,5 +136,5 @@ python3 tools/regress.py compare http://127.0.0.1:11433 tests/golden/orin-agx.js
 - [ ] 没有改 `engine/`、`backend/`，或者能说明为什么这是通用能力
 - [ ] 没有新增写死的模型名、编号或路径
 - [ ] 没有复制 `parts/` 里已有的算法
-- [ ] `with_padded` 的承诺核对过：批内结果与单独运行一致
+- [ ] `with_padded` 的承诺核对过：结果与不补零、单条运行的 ONNX Runtime 一致
 - [ ] 被取代的旧代码已删除，没有留两套

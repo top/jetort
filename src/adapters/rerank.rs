@@ -5,7 +5,7 @@ use super::{take, wrong_input, Adapter, Encoded, TaskInput, TaskOutput};
 use crate::error::AppError;
 use crate::model::Description;
 use crate::parts::text;
-use crate::tensor::{GraphInfo, Outputs};
+use crate::tensor::{GraphInfo, Outputs, Pad};
 use tokenizers::Tokenizer;
 
 pub struct Rerank {
@@ -20,9 +20,18 @@ pub struct Rerank {
 
 impl Rerank {
     pub fn new(model: &Description, graph: &GraphInfo) -> Result<Self, AppError> {
+        let tokenizer = text::load_tokenizer(model.name(), model.tokenizer.as_deref())?;
+        let mut inputs = SequenceInputs::new(model, graph);
+        let chat_prompt = model.name().to_lowercase().contains("qwen")
+            || model.dir.join("chat_template.jinja").exists();
+        if chat_prompt {
+            // The answer is what the model would say next, read at the last position.
+            inputs.pad = Pad::Start;
+            inputs.suffix = text::encode_batch(&tokenizer, vec![PROMPT_END])?[0].len();
+        }
         Ok(Self {
-            tokenizer: text::load_tokenizer(model.name(), model.tokenizer.as_deref())?,
-            inputs: SequenceInputs::new(model, graph),
+            tokenizer,
+            inputs,
             output: graph.pick_output(&["logits"])?,
             is_probability: graph.outputs.iter().any(|output| {
                 matches!(
@@ -30,15 +39,16 @@ impl Rerank {
                     "relevance_score" | "probabilities" | "scores"
                 )
             }),
-            chat_prompt: model.name().to_lowercase().contains("qwen")
-                || model.dir.join("chat_template.jinja").exists(),
+            chat_prompt,
         })
     }
 }
 
+const PROMPT_END: &str = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
 fn chat_prompt(query: &str, document: &str) -> String {
     format!(
-        "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n<Instruct>: Given a web search query, retrieve relevant passages that answer the query\n<Query>: {query}\n<Document>: {document}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n<Instruct>: Given a web search query, retrieve relevant passages that answer the query\n<Query>: {query}\n<Document>: {document}{PROMPT_END}"
     )
 }
 

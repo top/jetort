@@ -143,7 +143,7 @@ impl Graph {
                     .all(|(axis, (&got, &want))| {
                         want < 0
                             || got as i64 == want
-                            || (axis == 1 && input.pad && (got as i64) < want)
+                            || (axis == 1 && input.pad.is_some() && (got as i64) < want)
                     });
             if !fits {
                 return Err(AppError::InvalidInput(format!(
@@ -169,7 +169,7 @@ impl Graph {
             return item
                 .inputs
                 .iter()
-                .filter(|input| input.pad)
+                .filter(|input| input.pad.is_some())
                 .filter_map(axis1)
                 .max();
         }
@@ -189,7 +189,7 @@ impl Graph {
         let declared = items.first().and_then(|item| {
             item.inputs
                 .iter()
-                .filter(|input| input.pad)
+                .filter(|input| input.pad.is_some())
                 .find_map(|input| {
                     let dim = *self.info.input(&input.name)?.shape.get(1)?;
                     usize::try_from(dim).ok().filter(|&dim| dim > 0)
@@ -508,7 +508,7 @@ fn stack(chunk: &[&Item], len: usize) -> Result<Vec<(String, Tensor)>, AppError>
                     "items of a batch have different inputs".into(),
                 ));
             }
-            let tensor = Tensor::stack(&parts, first.pad.then_some(len))?;
+            let tensor = Tensor::stack(&parts, first.pad.map(|side| (len, side)))?;
             Ok((first.name.clone(), tensor))
         })
         .collect()

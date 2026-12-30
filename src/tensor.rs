@@ -149,8 +149,8 @@ impl Tensor {
         Ok(Self { shape, data })
     }
 
-    /// Joins tensors along axis 0. With `pad_to`, axis 1 of each is first zero-padded to it.
-    pub fn stack(parts: &[&Tensor], pad_to: Option<usize>) -> Result<Self, AppError> {
+    /// Joins tensors along axis 0. With `pad`, axis 1 of each is first zero-padded to a length.
+    pub fn stack(parts: &[&Tensor], pad: Option<(usize, Pad)>) -> Result<Self, AppError> {
         let mismatch = || AppError::InvalidInput("tensors in a batch do not line up".to_string());
         let first = parts.first().ok_or_else(mismatch)?;
         let mut shape = first.shape.clone();
@@ -165,7 +165,7 @@ impl Tensor {
             .iter()
             .map(|p| p.shape.first().copied().unwrap_or(0))
             .sum();
-        if let Some(len) = pad_to {
+        if let Some((len, _)) = pad {
             *shape.get_mut(1).ok_or_else(mismatch)? = len;
         }
         for part in parts {
@@ -175,7 +175,7 @@ impl Tensor {
                     .iter()
                     .zip(&shape[1..])
                     .enumerate()
-                    .all(|(axis, (a, b))| a == b || (axis == 0 && pad_to.is_some() && a <= b));
+                    .all(|(axis, (a, b))| a == b || (axis == 0 && pad.is_some() && a <= b));
             if !fits {
                 return Err(mismatch());
             }
@@ -192,8 +192,15 @@ impl Tensor {
                     };
                     let row: usize = part.shape[1..].iter().product();
                     for r in 0..part.shape[0] {
-                        out.extend_from_slice(&values[r * row..(r + 1) * row]);
-                        out.resize(out.len() + padded_row - row, $zero);
+                        let values = &values[r * row..(r + 1) * row];
+                        let zeros = std::iter::repeat($zero).take(padded_row - row);
+                        if matches!(pad, Some((_, Pad::Start))) {
+                            out.extend(zeros);
+                            out.extend_from_slice(values);
+                        } else {
+                            out.extend_from_slice(values);
+                            out.extend(zeros);
+                        }
                     }
                 }
                 Data::$variant(out)
@@ -223,12 +230,20 @@ impl Tensor {
     }
 }
 
+/// Where zero padding goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pad {
+    /// For graphs that read their answer from the last position.
+    Start,
+    End,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Input {
     pub name: String,
     pub tensor: Tensor,
-    /// Axis 1 is the sequence axis and may be zero-padded.
-    pub pad: bool,
+    /// Axis 1 is the sequence axis and may be zero-padded on this side.
+    pub pad: Option<Pad>,
 }
 
 /// One unit of work: the inputs of a single forward pass with a batch size of one.
@@ -251,23 +266,23 @@ impl Item {
         self.inputs.push(Input {
             name: name.into(),
             tensor,
-            pad: false,
+            pad: None,
         });
         self
     }
 
     /// Adds an input whose axis 1 may be zero-padded, which makes the item batchable.
-    pub fn with_padded(mut self, name: impl Into<String>, tensor: Tensor) -> Self {
+    pub fn with_padded(mut self, name: impl Into<String>, tensor: Tensor, side: Pad) -> Self {
         self.inputs.push(Input {
             name: name.into(),
             tensor,
-            pad: true,
+            pad: Some(side),
         });
         self
     }
 
     pub fn is_batchable(&self) -> bool {
-        self.inputs.iter().any(|input| input.pad)
+        self.inputs.iter().any(|input| input.pad.is_some())
     }
 
     pub fn get(&self, name: &str) -> Option<&Tensor> {
@@ -323,18 +338,20 @@ mod tests {
     fn stacking_pads_the_sequence_axis_and_rows_split_back() {
         let a = Tensor::row(vec![1, 2, 3]);
         let b = Tensor::row(vec![4]);
-        let batch = Tensor::stack(&[&a, &b], Some(4)).unwrap();
+        let batch = Tensor::stack(&[&a, &b], Some((4, Pad::End))).unwrap();
         assert_eq!(batch.shape, vec![2, 4]);
         assert_eq!(batch.data, Data::I64(vec![1, 2, 3, 0, 4, 0, 0, 0]));
         assert_eq!(batch.slice_row(1).data, Data::I64(vec![4, 0, 0, 0]));
+        let batch = Tensor::stack(&[&a, &b], Some((4, Pad::Start))).unwrap();
+        assert_eq!(batch.data, Data::I64(vec![0, 1, 2, 3, 0, 0, 0, 4]));
 
         // Without padding, different lengths are an error rather than a corrupted batch.
         assert!(Tensor::stack(&[&a, &b], None).is_err());
         // A longer row never gets cut.
-        assert!(Tensor::stack(&[&a, &b], Some(2)).is_err());
+        assert!(Tensor::stack(&[&a, &b], Some((2, Pad::End))).is_err());
         // Trailing axes keep their place: [1, frames, features].
         let f = Tensor::new(vec![1, 1, 2], Data::F32(vec![1.0, 2.0])).unwrap();
-        let padded = Tensor::stack(&[&f], Some(2)).unwrap();
+        let padded = Tensor::stack(&[&f], Some((2, Pad::End))).unwrap();
         assert_eq!(padded.data, Data::F32(vec![1.0, 2.0, 0.0, 0.0]));
     }
 
