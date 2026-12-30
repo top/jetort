@@ -7,4 +7,5 @@ models:
   - name: qwen3-embedding
     hf_repo: onnx-community/Qwen3-Embedding-0.6B-ONNX
     hf_file: onnx/model_int8.onnx
+    pooling: last
     load_on_startup: false

@@ -126,7 +126,7 @@ fn parse_wav(bytes: &[u8]) -> Result<Vec<f32>, String> {
 
     // Resample to 16,000 Hz if necessary
     if sample_rate != 16000 && !mono_samples.is_empty() {
-        return Ok(resample_linear(&mono_samples, sample_rate, 16000));
+        return Ok(resample(&mono_samples, sample_rate, 16000));
     }
 
     Ok(mono_samples)
@@ -136,33 +136,37 @@ fn parse_wav(bytes: &[u8]) -> Result<Vec<f32>, String> {
 /// allocate far more than was uploaded.
 const SAMPLE_RATES: std::ops::RangeInclusive<u32> = 4_000..=384_000;
 
-/// Simple, high-speed linear resampler
-fn resample_linear(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    if samples.is_empty() || src_rate == dst_rate {
-        return samples.to_vec();
-    }
+/// Zero crossings of the sinc kernel on each side.
+const SINC_WIDTH: f64 = 16.0;
 
-    let ratio = src_rate as f64 / dst_rate as f64;
-    let dst_len = (samples.len() as f64 / ratio).round() as usize;
-    let mut resampled = Vec::with_capacity(dst_len);
-
-    for i in 0..dst_len {
-        let src_idx = i as f64 * ratio;
-        let base = src_idx.floor() as usize;
-        let frac = (src_idx - base as f64) as f32;
-
-        if base + 1 < samples.len() {
-            let s0 = samples[base];
-            let s1 = samples[base + 1];
-            resampled.push(s0 + frac * (s1 - s0));
-        } else if base < samples.len() {
-            resampled.push(samples[base]);
-        } else {
-            break;
-        }
-    }
-
-    resampled
+/// Band-limited resampling with a Hann-windowed sinc. Frequencies the new rate cannot carry are
+/// removed; plain interpolation would fold them back into the speech band.
+fn resample(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    use std::f64::consts::PI;
+    let ratio = f64::from(src_rate) / f64::from(dst_rate);
+    let cutoff = (1.0 / ratio).min(1.0);
+    let reach = SINC_WIDTH / cutoff;
+    let length = (samples.len() as f64 / ratio).round() as usize;
+    (0..length)
+        .map(|index| {
+            let center = index as f64 * ratio;
+            let first = (center - reach).ceil().max(0.0) as usize;
+            let last = ((center + reach).floor() as usize).min(samples.len() - 1);
+            let (mut sum, mut total) = (0.0, 0.0);
+            for (at, &sample) in samples.iter().enumerate().take(last + 1).skip(first) {
+                let x = (at as f64 - center) * cutoff;
+                let sinc = if x == 0.0 {
+                    1.0
+                } else {
+                    (PI * x).sin() / (PI * x)
+                };
+                let weight = sinc * (0.5 + 0.5 * (PI * x / SINC_WIDTH).cos());
+                sum += weight * f64::from(sample);
+                total += weight;
+            }
+            (sum / total) as f32
+        })
+        .collect()
 }
 
 /// Shifts and scales a waveform to zero mean and unit variance.
@@ -364,6 +368,30 @@ mod tests {
         for rate in [0, 1, 1_000_000] {
             assert!(decode_audio_to_pcm(&create_synthetic_wav_bytes(1600, rate)).is_err());
         }
+    }
+
+    #[test]
+    fn resampling_keeps_speech_and_removes_what_would_alias() {
+        let tone = |hz: f32, rate: u32| -> Vec<f32> {
+            let step = 2.0 * PI * hz / rate as f32;
+            (0..rate / 4).map(|i| (i as f32 * step).sin()).collect()
+        };
+        let peak = |samples: &[f32]| {
+            let middle = &samples[200..samples.len() - 200];
+            middle.iter().fold(0.0f32, |peak, x| peak.max(x.abs()))
+        };
+        let (kept, expected) = (
+            resample(&tone(1000.0, 24_000), 24_000, 16_000),
+            tone(1000.0, 16_000),
+        );
+        assert_eq!(kept.len(), expected.len());
+        let error: Vec<f32> = kept.iter().zip(&expected).map(|(a, b)| a - b).collect();
+        assert!(peak(&error) < 0.01, "{}", peak(&error));
+        // 11 kHz does not fit into 16 kHz audio; interpolation would turn it into 5 kHz.
+        assert!(peak(&resample(&tone(11_000.0, 24_000), 24_000, 16_000)) < 0.01);
+        let raised = resample(&tone(1000.0, 8_000), 8_000, 16_000);
+        assert!((peak(&raised) - 1.0).abs() < 0.02);
+        assert!(resample(&[], 8_000, 16_000).is_empty());
     }
 
     #[test]

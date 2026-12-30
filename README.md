@@ -140,6 +140,7 @@ models:
     alias: "text-embedding-3-small"
     hf_repo: "onnx-community/Qwen3-Embedding-0.6B-ONNX"
     hf_file: "onnx/model_int8.onnx"
+    pooling: last                 # mean, cls or last; default: 1_Pooling/config.json, else mean
 
   # Reranker Model
   - name: "bge-reranker-v2-m3"
@@ -536,6 +537,7 @@ models:
     alias: "text-embedding-3-small"
     hf_repo: "onnx-community/Qwen3-Embedding-0.6B-ONNX"
     hf_file: "onnx/model_int8.onnx"
+    pooling: last                 # mean, cls or last; default: 1_Pooling/config.json, else mean
 
   - name: "bge-reranker-v2-m3"
     hf_repo: "onnx-community/bge-reranker-v2-m3-ONNX"

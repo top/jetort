@@ -8,8 +8,9 @@ use crate::model::describe::read_json;
 use crate::model::Description;
 use crate::parts::{normalize, text};
 use crate::tensor::{Data, GraphInfo, Item, Outputs, Tensor};
+use std::path::Path;
 use tokenizers::Tokenizer;
-use tracing::warn;
+use tracing::info;
 
 pub struct Embed {
     tokenizer: Tokenizer,
@@ -20,15 +21,12 @@ pub struct Embed {
 
 impl Embed {
     pub fn new(model: &Description, graph: &GraphInfo) -> Result<Self, AppError> {
-        let pooling = model.config.pooling.unwrap_or_default();
-        if let Some(declared) = declared_pooling(model).filter(|p| *p != pooling) {
-            warn!(
-                model = %model.name(),
-                used = ?pooling,
-                ?declared,
-                "1_Pooling/config.json asks for another pooling; set 'pooling' in the configuration to choose"
-            );
-        }
+        let configured = model
+            .config
+            .pooling
+            .or_else(|| declared_pooling(&model.dir));
+        let pooling = configured.unwrap_or_default();
+        info!(model = %model.name(), ?pooling, from_model_or_config = configured.is_some(), "embedding pooling");
         Ok(Self {
             tokenizer: text::load_tokenizer(model.name(), model.tokenizer.as_deref())?,
             inputs: SequenceInputs::new(model, graph),
@@ -38,8 +36,9 @@ impl Embed {
     }
 }
 
-fn declared_pooling(model: &Description) -> Option<Pooling> {
-    let config = read_json(&model.dir.join("1_Pooling/config.json"))?;
+/// What the model's sentence-transformers files say it was trained with.
+fn declared_pooling(dir: &Path) -> Option<Pooling> {
+    let config = read_json(&dir.join("1_Pooling/config.json"))?;
     let on = |key: &str| config.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
     [
         ("pooling_mode_cls_token", Pooling::Cls),
@@ -120,6 +119,17 @@ fn pool(states: &Tensor, tokens: usize, pooling: Pooling) -> Result<Vec<f32>, Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_model_declares_its_pooling() {
+        let dir = std::env::temp_dir().join(format!("jetort-pooling-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("1_Pooling")).unwrap();
+        assert_eq!(declared_pooling(&dir), None);
+        let declared = r#"{"pooling_mode_mean_tokens":false,"pooling_mode_lasttoken":true}"#;
+        std::fs::write(dir.join("1_Pooling/config.json"), declared).unwrap();
+        assert_eq!(declared_pooling(&dir), Some(Pooling::Last));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn pooling_ignores_padding() {

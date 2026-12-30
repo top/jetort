@@ -106,7 +106,8 @@ pub struct ModelConfig {
     #[serde(default, alias = "tokenizer", alias = "vocab_path", alias = "vocab")]
     pub tokenizer_path: Option<String>,
 
-    /// How an embedding model's token states become one vector. Defaults to `mean`.
+    /// How an embedding model's token states become one vector. Defaults to what
+    /// the model's `1_Pooling/config.json` declares, else `mean`.
     #[serde(default)]
     pub pooling: Option<Pooling>,
 
