@@ -18,7 +18,6 @@ use crate::task::ModelTask;
 use crate::tensor::{GraphInfo, Item, Outputs};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Semaphore;
 
 pub struct ServedModel {
     pub description: Description,
@@ -43,14 +42,10 @@ pub struct Reply {
 
 impl ServedModel {
     /// Blocking: opens sessions. Call it from a blocking thread of the Tokio runtime.
-    fn load(
-        description: Description,
-        artifact: Artifact,
-        gate: Arc<Semaphore>,
-    ) -> Result<Self, AppError> {
+    fn load(description: Description, artifact: Artifact) -> Result<Self, AppError> {
         let config = &description.config;
         let opened = backend::open(config, &artifact)?;
-        let engine = Engine::new(config, artifact, opened, description.context_len, gate);
+        let engine = Engine::new(config, artifact, opened, description.context_len);
         let task = adapters::build(&description, engine.info())?.map(|adapter| {
             let adapter: Arc<dyn Adapter> = Arc::from(adapter);
             let reducer = adapter.clone();

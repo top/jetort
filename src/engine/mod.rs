@@ -18,7 +18,6 @@ use batcher::{Batcher, BatcherConfig};
 use metrics::ModelMetrics;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
 
 /// What to keep of each forward pass.
 pub struct Readout {
@@ -61,16 +60,9 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// `gate` is shared by every engine of the process and bounds concurrent forward passes.
     /// `max_len` is the longest sequence the model accepts. Must run inside a Tokio runtime.
-    pub fn new(
-        config: &ModelConfig,
-        artifact: Artifact,
-        opened: Opened,
-        max_len: usize,
-        gate: Arc<Semaphore>,
-    ) -> Self {
-        let graph = Arc::new(Graph::new(config, artifact, opened, max_len, gate));
+    pub fn new(config: &ModelConfig, artifact: Artifact, opened: Opened, max_len: usize) -> Self {
+        let graph = Arc::new(Graph::new(config, artifact, opened, max_len));
         let max_batch = graph.max_batch();
         let batcher = Batcher::spawn(
             config.name.clone(),

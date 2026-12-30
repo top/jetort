@@ -13,7 +13,6 @@ use crate::tensor::{GraphInfo, Item, Outputs, Tensor};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 pub struct Graph {
@@ -34,7 +33,6 @@ pub struct Graph {
     fallback_init: Mutex<()>,
     primary_cost: AdaptiveCostLimit,
     fallback_cost: AdaptiveCostLimit,
-    gate: Arc<Semaphore>,
     pub metrics: ModelMetrics,
 }
 
@@ -51,7 +49,6 @@ impl Graph {
         artifact: Artifact,
         opened: Opened,
         max_len: usize,
-        gate: Arc<Semaphore>,
     ) -> Self {
         let info = opened.sessions[0].graph_info();
         let fixed = |axis: usize| {
@@ -83,7 +80,6 @@ impl Graph {
             fallback_init: Mutex::new(()),
             primary_cost: AdaptiveCostLimit::new(),
             fallback_cost: AdaptiveCostLimit::new(),
-            gate,
             metrics: ModelMetrics::default(),
             config: config.clone(),
             artifact,
@@ -362,14 +358,7 @@ impl Graph {
                 .collect(),
             Some(len) => stack(chunk, len)?,
         };
-        let mut outputs = {
-            // Session first, then the gate: a holder of the gate never waits for anything.
-            let mut session = sessions.acquire();
-            let _turn = tokio::runtime::Handle::current()
-                .block_on(self.gate.acquire())
-                .map_err(|_| AppError::Internal("the engine is shutting down".to_string()))?;
-            session.run(inputs, &readout.outputs)?
-        };
+        let mut outputs = sessions.acquire().run(inputs, &readout.outputs)?;
         if pad_to.is_none() {
             return Ok(vec![(readout.reduce)(chunk[0], outputs)?]);
         }

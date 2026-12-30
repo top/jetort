@@ -18,12 +18,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{error, info, warn};
-
-/// Forward passes allowed at the same time in the whole process. On an AGX Orin under mixed
-/// load, 2 gave 17% more throughput and a 15% lower median latency than 1.
-const CONCURRENT_FORWARDS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -223,7 +219,6 @@ struct Inner {
     /// One load at a time, so that memory checks see the result of the previous one.
     loading: AsyncMutex<()>,
     building: AsyncMutex<()>,
-    gate: Arc<Semaphore>,
     initialized: AtomicBool,
 }
 
@@ -240,7 +235,6 @@ impl ModelRegistry {
                 entries: RwLock::default(),
                 loading: AsyncMutex::default(),
                 building: AsyncMutex::default(),
-                gate: Arc::new(Semaphore::new(CONCURRENT_FORWARDS)),
                 initialized: AtomicBool::new(false),
             }),
         }
@@ -400,7 +394,6 @@ impl ModelRegistry {
         };
         let started = Instant::now();
         let config = entry.effective_config();
-        let gate = self.inner.gate.clone();
         let total_mb = get_memory_snapshot().system_total_mb;
         let mut before_mb = 0.0;
         let result = if self.free_up(needed_mb + footprint::headroom_mb(total_mb), entry, evict) {
@@ -408,7 +401,7 @@ impl ModelRegistry {
             super::blocking(move || {
                 let model = Description::resolve(&config)?;
                 let artifact = Artifact::prepare(&config, &model.graph, &model.inspection);
-                ServedModel::load(model, artifact, gate)
+                ServedModel::load(model, artifact)
             })
             .await
         } else {
