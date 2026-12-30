@@ -165,64 +165,46 @@ fn resample_linear(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     resampled
 }
 
-/// Standard 80-channel Log-Mel Filterbank (Fbank) feature extractor for ASR models (e.g. SenseVoice)
-/// Parameters: 16kHz, 25ms window (400 samples), 10ms frame shift (160 samples), 512 FFT, 80 Mel filters.
-pub fn compute_fbank_80(samples: &[f32]) -> (Vec<f32>, usize) {
-    let sample_rate = 16000.0f32;
-    let frame_len = 400; // 25ms
-    let frame_step = 160; // 10ms
-    let n_fft = 512;
-    let n_mels = 80;
+pub const MEL_BINS: usize = 80;
+const FRAME_LEN: usize = 400; // 25 ms at 16 kHz
+const FRAME_STEP: usize = 160; // 10 ms
+const FFT_LEN: usize = 512;
+const PRE_EMPHASIS: f32 = 0.97;
 
-    if samples.len() < frame_len {
+/// 80-channel log-mel features as Kaldi computes them (Hamming window, no dither, frames only
+/// where they fit), which is what SenseVoice, Paraformer and WeSpeaker models are trained on.
+/// `scale` brings samples in `-1..=1` to the range used in training. Returns the features and
+/// the number of frames.
+pub fn kaldi_fbank(samples: &[f32], scale: f32) -> (Vec<f32>, usize) {
+    if samples.len() < FRAME_LEN {
         return (Vec::new(), 0);
     }
+    let frames = (samples.len() - FRAME_LEN) / FRAME_STEP + 1;
+    let window: Vec<f32> = (0..FRAME_LEN)
+        .map(|n| 0.54 - 0.46 * (2.0 * PI * n as f32 / (FRAME_LEN - 1) as f32).cos())
+        .collect();
+    let filters = mel_filters();
+    let mut features = Vec::with_capacity(frames * MEL_BINS);
+    let mut buffer = vec![0.0f32; FFT_LEN];
+    let mut power = vec![0.0f32; FFT_LEN / 2 + 1];
 
-    let num_frames = (samples.len() - frame_len) / frame_step + 1;
-    let mut fbank_features = Vec::with_capacity(num_frames * n_mels);
-
-    // Precompute Hamming window
-    let mut window = Vec::with_capacity(frame_len);
-    for n in 0..frame_len {
-        let w = 0.54 - 0.46 * ((2.0 * PI * n as f32) / (frame_len as f32 - 1.0)).cos();
-        window.push(w);
+    for start in (0..frames).map(|frame| frame * FRAME_STEP) {
+        let frame = &samples[start..start + FRAME_LEN];
+        let mean = frame.iter().sum::<f32>() / FRAME_LEN as f32;
+        let mut previous = (frame[0] - mean) * scale;
+        for ((out, sample), weight) in buffer.iter_mut().zip(frame).zip(&window) {
+            let sample = (sample - mean) * scale;
+            *out = (sample - PRE_EMPHASIS * previous) * weight;
+            previous = sample;
+        }
+        buffer[FRAME_LEN..].fill(0.0);
+        compute_power_spectrum(&buffer, &mut power);
+        features.extend(filters.iter().map(|filter| {
+            let energy: f32 = filter.iter().zip(&power).map(|(w, p)| w * p).sum();
+            energy.max(f32::EPSILON).ln()
+        }));
     }
-
-    // Precompute Mel filterbank matrix (80 x (n_fft / 2 + 1))
-    let num_bins = n_fft / 2 + 1;
-    let mel_filters = create_mel_filters(n_mels, num_bins, sample_rate);
-
-    let mut frame_buf = vec![0.0f32; n_fft];
-    let mut power_spectrum = vec![0.0f32; num_bins];
-
-    for f in 0..num_frames {
-        let start = f * frame_step;
-
-        // Apply pre-emphasis and window
-        for i in 0..frame_len {
-            let sample = samples[start + i];
-            frame_buf[i] = sample * window[i];
-        }
-        for i in frame_len..n_fft {
-            frame_buf[i] = 0.0;
-        }
-
-        // Discrete Fourier Transform (real power spectrum)
-        compute_power_spectrum(&frame_buf, &mut power_spectrum);
-
-        // Apply 80 Mel filters
-        for m in 0..n_mels {
-            let filter = &mel_filters[m];
-            let mut mel_energy = 0.0f32;
-            for k in 0..num_bins {
-                mel_energy += power_spectrum[k] * filter[k];
-            }
-            // Log-energy with floor to prevent negative infinity
-            fbank_features.push((mel_energy.max(1e-5)).ln());
-        }
-    }
-
-    (fbank_features, num_frames)
+    (features, frames)
 }
 
 /// Compute power spectrum |X(k)|^2 for real signal using radix-2 Cooley-Tukey FFT.
@@ -238,10 +220,8 @@ fn compute_power_spectrum(signal: &[f32], output: &mut [f32]) {
     // In-place radix-2 FFT
     fft_in_place(&mut re, &mut im);
 
-    // Compute power spectrum |X(k)|^2 / N
-    let inv_n = 1.0 / n as f32;
     for k in 0..num_bins {
-        output[k] = (re[k] * re[k] + im[k] * im[k]) * inv_n;
+        output[k] = re[k] * re[k] + im[k] * im[k];
     }
 }
 
@@ -304,51 +284,23 @@ fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
     }
 }
 
-/// Create triangular Mel filterbank matrix
-fn create_mel_filters(n_mels: usize, num_bins: usize, sample_rate: f32) -> Vec<Vec<f32>> {
-    let low_freq = 0.0f32;
-    let high_freq = sample_rate / 2.0;
-
-    let hz_to_mel = |hz: f32| 2595.0 * (1.0 + hz / 700.0).log10();
-    let mel_to_hz = |mel: f32| 700.0 * (10.0f32.powf(mel / 2595.0) - 1.0);
-
-    let low_mel = hz_to_mel(low_freq);
-    let high_mel = hz_to_mel(high_freq);
-
-    let mel_step = (high_mel - low_mel) / (n_mels + 1) as f32;
-    let mut mel_points = Vec::with_capacity(n_mels + 2);
-    for i in 0..=(n_mels + 1) {
-        mel_points.push(low_mel + i as f32 * mel_step);
-    }
-
-    let mut bin_freqs = Vec::with_capacity(n_mels + 2);
-    for mel in &mel_points {
-        let hz = mel_to_hz(*mel);
-        let bin = ((num_bins as f32 - 1.0) * hz / (sample_rate / 2.0)).round() as usize;
-        bin_freqs.push(bin.min(num_bins - 1));
-    }
-
-    let mut filters = Vec::with_capacity(n_mels);
-    for m in 0..n_mels {
-        let mut filter = vec![0.0f32; num_bins];
-        let left = bin_freqs[m];
-        let center = bin_freqs[m + 1];
-        let right = bin_freqs[m + 2];
-
-        if center > left {
-            for k in left..center {
-                filter[k] = (k - left) as f32 / (center - left) as f32;
-            }
-        }
-        if right > center {
-            for k in center..=right {
-                filter[k] = (right - k) as f32 / (right - center) as f32;
-            }
-        }
-        filters.push(filter);
-    }
-
-    filters
+/// Triangles that are linear on the mel scale, from 20 Hz to 8 kHz. One row of FFT-bin weights
+/// per channel.
+fn mel_filters() -> Vec<Vec<f32>> {
+    let mel = |hz: f32| 1127.0 * (1.0 + hz / 700.0).ln();
+    let (low, high) = (mel(20.0), mel(8000.0));
+    let step = (high - low) / (MEL_BINS + 1) as f32;
+    (0..MEL_BINS)
+        .map(|channel| {
+            let left = low + channel as f32 * step;
+            (0..FFT_LEN / 2)
+                .map(|bin| {
+                    let at = (mel(bin as f32 * 16000.0 / FFT_LEN as f32) - left) / step;
+                    at.min(2.0 - at).max(0.0)
+                })
+                .collect()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -403,12 +355,27 @@ mod tests {
         }
     }
 
+    /// Reference values from `kaldi-native-fbank` 1.x with dither off and a Hamming window.
     #[test]
-    fn test_fbank_80_computation() {
-        // 800 samples = 50ms at 16kHz
-        let samples: Vec<f32> = (0..800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
-        let (fbank, num_frames) = compute_fbank_80(&samples);
-        assert!(num_frames > 0);
-        assert_eq!(fbank.len(), num_frames * 80);
+    fn features_match_kaldi() {
+        let samples: Vec<f32> = (0..800)
+            .map(|i| i as f64)
+            .map(|i| ((i * 0.05).sin() * 0.5 + (i * i * 0.0004).sin() * 0.2 + 0.1) as f32)
+            .collect();
+        let (features, frames) = kaldi_fbank(&samples, 32768.0);
+        assert_eq!((frames, features.len()), (3, 3 * MEL_BINS));
+        let channels = [0, 1, 5, 20, 40, 60, 79];
+        for (frame, expected) in [
+            (0, [16.542, 17.609, 21.845, 20.536, 12.324, 11.428, 11.286]),
+            (2, [16.308, 17.793, 21.744, 17.656, 14.84, 12.292, 11.942]),
+        ] {
+            for (channel, expected) in channels.into_iter().zip(expected) {
+                let got = features[frame * MEL_BINS + channel];
+                assert!(
+                    (got - expected).abs() < 0.01,
+                    "{frame}/{channel}: {got} != {expected}"
+                );
+            }
+        }
     }
 }
