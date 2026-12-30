@@ -3,7 +3,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use http_body_util::BodyExt;
-use jetort::{config::AppConfig, create_router, engine::ModelRegistry};
+use jetort::{api::create_router, config::AppConfig, serve::ModelRegistry};
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -123,10 +123,7 @@ async fn test_model_not_found_infer() {
         .await
         .unwrap();
 
-    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let json: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(json["code"], "not_implemented");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -567,4 +564,51 @@ async fn test_audio_speech_validation() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+/// Management opens arbitrary files, so only a direct local caller may use it.
+#[tokio::test]
+async fn management_is_local_only() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let app = create_router(ModelRegistry::new());
+    let status = |peer: Option<&str>, header: Option<(&str, &str)>| {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v2/repository/models/x/unload");
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        if let Some(peer) = peer {
+            let peer: SocketAddr = peer.parse().unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer));
+        }
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap() }
+    };
+    // Allowed through: the model simply does not exist.
+    for peer in ["127.0.0.1:5000", "[::1]:5000", "[::ffff:127.0.0.1]:5000"] {
+        assert_eq!(
+            status(Some(peer), None).await.status(),
+            StatusCode::NOT_FOUND,
+            "{peer}"
+        );
+    }
+    assert_eq!(
+        status(Some("10.0.0.7:5000"), None).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(status(None, None).await.status(), StatusCode::FORBIDDEN);
+    for header in [
+        ("origin", "http://localhost:3000"),
+        ("x-forwarded-for", "10.0.0.7"),
+    ] {
+        let response = status(Some("127.0.0.1:5000"), Some(header)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{header:?}");
+        assert!(!response
+            .headers()
+            .contains_key("access-control-allow-origin"));
+    }
 }

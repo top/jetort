@@ -83,11 +83,11 @@ JetOrt is dedicated to non-autoregressive, single-pass ONNX models: embeddings, 
   - `/v1/systemone`: Choice, Score, and Noul questions backed by calibrated GLiClass/OpenJev ONNX bundles.
   - Automatically detects `config.json`, `tokenizer.json`, and `calibrator.json`; no JetOrt-specific model type setting is required.
 * **KServe v2 health and metadata**:
-  - `/v2/health/live`, `/v2/health/ready`, and `/v2/models/{name}` metadata. `/v2/models/{name}/infer` is a placeholder that returns HTTP 501 `not_implemented` and is not listed on model cards.
+  - `/v2/health/live`, `/v2/health/ready`, and `/v2/models/{name}` metadata. `/v2/models/{name}/infer` runs raw tensors on any model.
 * **Universal Model-Agnostic Tokenizer & Vocab Auto-Discovery**:
   - Automatically locates and parses `tokenizer.json`, `vocab.json`, `vocab.txt`, `tokens.txt`, and `dict.txt` from local Hugging Face cache snapshots.
 * **Per-target execution providers**:
-  - `cargo build --release` compiles all pure-Rust EP wrappers (`cuda`, `tensorrt`, `coreml`, `directml`) with dynamic ONNX Runtime loading (`load-dynamic`). At runtime, `auto` tries Jetson and Linux NVIDIA `TensorRT → CUDA → CPU`, macOS `CoreML → CPU`, Windows NVIDIA `TensorRT → CUDA → CPU`, or CPU-only via `--no-default-features`. The provider name in logs and `/v1/models` is the backend that actually loaded.
+  - `cargo build --release` compiles all pure-Rust EP wrappers (`cuda`, `tensorrt`, `coreml`) with dynamic ONNX Runtime loading (`load-dynamic`). At runtime, `auto` tries Jetson and Linux NVIDIA `TensorRT → CUDA → CPU`, macOS `CoreML → CPU`, or CPU-only via `--no-default-features`. The provider name in logs and `/v1/models` is the backend that actually loaded.
 * **Persistent TensorRT Engine Cache**:
   - At startup, missing TensorRT engines are compiled one model at a time in isolated processes and serialized to `.cache/<model>`. Successful builds are reused across restarts.
   - If a build fails, that model immediately uses the next configured provider for the current process; requests never trigger another TensorRT build.
@@ -95,8 +95,8 @@ JetOrt is dedicated to non-autoregressive, single-pass ONNX models: embeddings, 
   - `pad_seq_len` defaults to dynamic (unset) on CUDA and CPU. It is not the context length. When the loaded backend is TensorRT, sequences use the smallest of 128/256/512/1024 that fits the input and `n_ctx`.
 * **Smart Model Alias & Fallback Routing**:
   - Built-in fallback routing handles clients that hardcode `whisper-1` or `text-embedding-ada-002` by automatically delegating to registered audio or embedding models.
-* **Zero-Downtime Hot Reload**:
-  - Atomically load, update, and unload models at runtime via HTTP API using lock-free `Arc<RwLock>` registry management.
+* **Runtime Model Management**:
+  - Load, replace, and unload models over HTTP from the local machine. Requests in flight finish on the model they started with.
 
 ---
 
@@ -140,6 +140,7 @@ models:
     alias: "text-embedding-3-small"
     hf_repo: "onnx-community/Qwen3-Embedding-0.6B-ONNX"
     hf_file: "onnx/model_int8.onnx"
+    pooling: last                 # mean, cls or last; default: 1_Pooling/config.json, else mean
 
   # Reranker Model
   - name: "bge-reranker-v2-m3"
@@ -182,10 +183,7 @@ hf download heman10x/rlcd-modernbert-151m
 
 Output:
 ```text
-INFO jetort::engine::session: Loading ONNX model session... model="qwen3-embedding"
-INFO jetort::engine::session: Tokenizer loaded successfully from json model="qwen3-embedding"
-INFO jetort::engine::session: Model session loaded successfully model="qwen3-embedding" active_provider="TensorRT"
-INFO jetort: Starting HTTP inference service listening on http://0.0.0.0:11433
+INFO jetort: server listening address=0.0.0.0:11433
 ```
 
 ---
@@ -470,11 +468,20 @@ curl -s http://localhost:11433/v2/models/qwen3-embedding | jq
 
 #### Raw Tensor Forward Execution:
 
-`POST /v2/models/{name}/infer` is reserved for the KServe v2 data-plane
-implementation and currently returns HTTP 501 `not_implemented`. Use the
-OpenAI-compatible endpoints above for supported inference operations.
+```bash
+curl -s http://localhost:11433/v2/models/qwen3-embedding/infer \
+  -H "Content-Type: application/json" \
+  -d '{"inputs": [
+    {"name": "input_ids", "shape": [1, 3], "datatype": "INT64", "data": [9707, 1879, 0]},
+    {"name": "attention_mask", "shape": [1, 3], "datatype": "INT64", "data": [1, 1, 1]}
+  ]}'
+```
 
-#### Zero-Downtime Model Reload & Unload:
+#### Load & Unload (local machine only)
+
+These two endpoints accept file paths, so they answer only direct connections from the
+machine itself: not proxied requests, and not web pages.
+
 ```bash
 # Dynamically register or update a model
 curl -s -X POST http://localhost:11433/v2/repository/models/new-model/load \
@@ -530,6 +537,7 @@ models:
     alias: "text-embedding-3-small"
     hf_repo: "onnx-community/Qwen3-Embedding-0.6B-ONNX"
     hf_file: "onnx/model_int8.onnx"
+    pooling: last                 # mean, cls or last; default: 1_Pooling/config.json, else mean
 
   - name: "bge-reranker-v2-m3"
     hf_repo: "onnx-community/bge-reranker-v2-m3-ONNX"
@@ -552,7 +560,7 @@ Decision models have two decision-specific configuration properties:
 
 | Property | Required | Canonical values | Meaning |
 |---|---:|---|---|
-| `task` | No | `auto`, `decision`, `rerank`, `embedding`, `classification`, `asr`, `custom` | Public model capability. Use `decision` for `/v1/systemone` and `/v1/decision`. |
+| `task` | No | `auto`, `decision`, `rerank`, `embedding`, `classification`, `asr`, `tts`, `custom` | Public model capability. Use `decision` for `/v1/systemone` and `/v1/decision`. |
 | `decision_contract` | No | `auto`, `gliclass`, `openjev`, `candidate_logits`, `token_logits`, `d1` | Input/output protocol used by the decision graph and tokenizer. |
 
 For a d1 bundle, configure `task: decision` and `decision_contract: d1`.
@@ -578,12 +586,14 @@ Logs always use the compact operational format. Embedding, reranking, raw ONNX, 
 
 ### Model Lifecycle and Memory Pressure
 
-Startup is deliberately sequential:
+The port opens first, then models start in the background, in configuration order.
+`/v2/health/live` answers at once; `/v2/health/ready` returns 503 until startup has finished.
+Models that are ready serve requests while others are still compiling.
 
-1. Discover every configured model and inspect its TensorRT cache.
-2. Compile each missing OneShot TensorRT cache in a separate child process, one at a time.
-3. If a compile fails, remove TensorRT from that model's provider list for this process and continue with CUDA/CPU.
-4. After compilation is complete, load `load_on_startup: true` models in configuration order.
+1. Load each `load_on_startup: true` model that needs no TensorRT build.
+2. Compile each missing TensorRT cache in a separate child process, one at a time. Until it is
+   done, requests for that model get a retryable 503.
+3. If a compile fails, that model continues on CUDA/CPU for the rest of this process.
 
 The compiler process exits after each model so CUDA, TensorRT, and Jetson UMA build allocations
 are fully reclaimed before the next model. JetOrt automatically reserves 12.5% of system memory
@@ -592,14 +602,13 @@ leases protect in-flight inference, including streaming responses, until complet
 
 Configured models remain visible in `/v1/models` with `meta.state` such as `loaded`, `unloaded`,
 `loading`, or `failed`. `load_on_startup: false` skips startup load; the first request loads
-that model using the already selected provider chain. Requests do not initiate a cold TensorRT
-build. If loading fails, `meta.state` is `failed` and the model is not served as loaded.
+that model. If loading fails, `meta.state` is `failed` and the model is not served as loaded.
 
 `POST /v2/repository/models/:name/load` returns
 `202 Accepted`; unloading an active model is deferred until its current requests finish.
 
 #### Dynamic Scheduling, Memory Shrinkage & OOM Recovery
-- **Automatic Arena Shrinkage**: Every forward pass sets ONNX Runtime's `memory.enable_memory_arena_shrinkage` (`cpu:0;gpu:0`) via `RunOptions`, releasing temporary activation buffers immediately after execution. Setting `cuda_memory_limit_mb` is generally unnecessary unless you explicitly need a hard per-model cap.
+- **Automatic Arena Shrinkage**: Every forward pass sets ONNX Runtime's `memory.enable_memory_arena_shrinkage` via `RunOptions`, releasing temporary activation buffers immediately after execution. Setting `cuda_memory_limit_mb` is generally unnecessary unless you explicitly need a hard per-model cap.
 - **Length-Sorted Bucketing & Per-Chunk Routing**: Embedding and rerank batches are sorted by token length before chunking (and restored to original request order afterward), keeping in-profile items on TensorRT while routing only over-profile items to the fallback backend.
 - **Cross-Request Micro-Batching**: Concurrent `/v1/embeddings` and `/v1/rerank` requests automatically coalesce while the device is busy (`batch_window_ms: 0` adds zero latency on an idle server).
 - **AIMD OOM Self-Healing & Fallback Idle Eviction**: On any `BFCArena` / CUDA OOM, JetOrt resets a poisoned fallback pool, halves the batch and retries down to `batch=1`, and adapts its internal cost ceiling via AIMD. Idle over-profile fallback sessions are automatically reclaimed after `fallback_idle_secs` (and prioritized for eviction under memory pressure before unloading primary models).
@@ -681,11 +690,17 @@ For a complete fresh installation:
    journalctl --user -u jetort.service -f
    ```
 
-### Generic Linux / Docker / macOS / Windows
-JetOrt compiles natively across all major platforms:
+### Generic Linux / Docker / macOS
+Jetson is the supported deployment target. These also build and run:
 * **macOS**: Automatically enables the **Apple CoreML** Execution Provider for Neural Engine (ANE) and GPU acceleration.
-* **Windows**: Supports **DirectML** and **CUDA/TensorRT**.
 * **Linux (x86_64 / aarch64)**: Supports **TensorRT**, **CUDA**, and **CPU**.
+
+---
+
+## Architecture
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the layers, how to add a model, and the
+rules that keep it that way.
 
 ---
 
@@ -702,7 +717,7 @@ cargo test
 Please ensure all Rust code adheres to the project's formatting and style guidelines:
 ```bash
 cargo fmt --all -- --check
-cargo clippy -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
 ---

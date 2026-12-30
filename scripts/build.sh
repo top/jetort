@@ -19,13 +19,12 @@ SERVICE=true
 
 usage() {
     cat <<'EOF'
-Usage: build.sh [--cpu | --target auto|jetson|linux-nvidia|macos|windows-nvidia|windows-other|linux-amd|cpu]
+Usage: build.sh [--cpu | --target auto|jetson|linux-nvidia|macos|cpu]
                 [--no-pull] [--no-service]
 
   auto (default)  All pure-Rust EP wrappers enabled (`cargo build --release`).
-                  Runtime selects TensorRT->CUDA->CPU (Linux/Windows) or CoreML->CPU (macOS).
+                  Runtime selects TensorRT->CUDA->CPU (Linux) or CoreML->CPU (macOS).
   --cpu / cpu     CPU-only build (`cargo build --release --no-default-features`).
-  windows-other   DirectML->CPU build (`--no-default-features --features directml`).
   --no-pull       Build the working tree as-is.
   --no-service    Build only; do not install or restart services.
 EOF
@@ -77,17 +76,16 @@ command -v cargo >/dev/null || {
 }
 
 case "$TARGET" in
-    cpu|linux-amd) FEATURES=(--no-default-features) ;;
-    windows-other) FEATURES=(--no-default-features --features directml) ;;
-    auto|jetson|linux-nvidia|macos|windows-nvidia) FEATURES=() ;;
+    cpu) FEATURES=(--no-default-features) ;;
+    auto|jetson|linux-nvidia|macos) FEATURES=() ;;
     *)
         echo "Unknown target: $TARGET" >&2
         usage >&2
         exit 2
         ;;
 esac
-echo "[build] cargo build --release ${FEATURES[*]+"${FEATURES[*]}"}"
-cargo build --release ${FEATURES[@]+"${FEATURES[@]}"}
+echo "[build] cargo build --release --locked ${FEATURES[*]+"${FEATURES[*]}"}"
+cargo build --release --locked ${FEATURES[@]+"${FEATURES[@]}"}
 BIN="$PROJECT_ROOT/target/release/jetort"
 echo "[ok] $BIN"
 
