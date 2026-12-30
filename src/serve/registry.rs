@@ -257,12 +257,17 @@ impl ModelRegistry {
     /// ready engine come first, so that a slow build never delays them.
     pub async fn init_from_config(&self, config: &AppConfig) {
         self.register(config);
-        self.start().await;
+        self.start(config).await;
     }
 
-    pub async fn start(&self) {
+    /// Configuration order: it decides who gets the memory when there is not enough for all.
+    pub async fn start(&self, config: &AppConfig) {
         let started = Instant::now();
-        let entries: Vec<Arc<Entry>> = self.inner.entries.read().values().cloned().collect();
+        let entries: Vec<Arc<Entry>> = {
+            let known = self.inner.entries.read();
+            let models = config.models.iter();
+            models.filter_map(|m| known.get(&m.name).cloned()).collect()
+        };
         let mut to_build = Vec::new();
         for entry in &entries {
             if entry.needs_build().await {

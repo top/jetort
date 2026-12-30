@@ -58,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let registry = ModelRegistry::new();
     registry.register(&config);
     let startup = registry.clone();
-    tokio::spawn(async move { startup.start().await });
+    tokio::spawn(async move { startup.start(&config).await });
 
     let app = create_router(registry).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
