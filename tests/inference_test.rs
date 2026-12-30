@@ -212,3 +212,34 @@ async fn loading_and_unloading_do_not_race() {
     // And it comes back.
     assert!(registry.acquire("embed").await.is_ok());
 }
+
+/// Evicting models for one that will not fit anyway would lose them for nothing.
+#[cfg(target_os = "linux")] // elsewhere available memory is unknown and everything is admitted
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_cannot_fit_evicts_nobody() {
+    if !runtime_available() {
+        return;
+    }
+    let registry = registry(true).await;
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/raw/model.onnx");
+    let dir = std::env::temp_dir().join(format!("jetort-huge-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(source, dir.join("model.onnx")).unwrap();
+    // Weights of one terabyte, without using the disk.
+    let weights = std::fs::File::create(dir.join("model.onnx.data")).unwrap();
+    weights.set_len(1 << 40).unwrap();
+
+    let yaml = format!(
+        "models: [{{ name: huge, path: {}/model.onnx, providers: [cpu], load_on_startup: false }}]",
+        dir.display()
+    );
+    let config: AppConfig = serde_yaml::from_str(&yaml).unwrap();
+    registry.register(&config);
+    let refused = registry.acquire("huge").await.err();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        matches!(refused, Some(AppError::ModelNotLoaded { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(registry.status("embed").unwrap().state, ModelState::Loaded);
+}

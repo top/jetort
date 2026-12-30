@@ -54,7 +54,8 @@ impl Vocabulary {
             if let Ok(tokenizer) = Tokenizer::from_file(path) {
                 return Ok(Self::Tokenizer(Box::new(tokenizer)));
             }
-            load_vocab_json(path)
+            // Some exports carry a tokenizer.json that the library rejects beside a plain list.
+            load_vocab_json(path).or_else(|| load_vocab_json(&path.with_file_name("vocab.json")))
         } else {
             load_vocab_txt(path)
         }
@@ -85,7 +86,11 @@ impl Vocabulary {
                     .filter_map(|id| table.get(id))
                     // Control tokens such as <|zh|>, <blk>, </s>.
                     .filter(|token| !(token.starts_with('<') && token.ends_with('>')))
-                    .map(|token| token.replace('\u{2581}', " "))
+                    // "|" is the word boundary of character vocabularies (wav2vec 2.0).
+                    .map(|token| match token.as_str() {
+                        "|" => " ".to_string(),
+                        token => token.replace('\u{2581}', " "),
+                    })
                     .collect();
                 Ok(text.trim().to_string())
             }
@@ -143,4 +148,24 @@ fn load_vocab_json(path: &Path) -> Option<HashMap<u32, String>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_vocabulary_replaces_an_unreadable_tokenizer() {
+        let dir = std::env::temp_dir().join(format!("jetort-vocab-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let broken = dir.join("tokenizer.json");
+        std::fs::write(&broken, r#"{"version":"1.0","model":{}}"#).unwrap();
+        assert!(Vocabulary::load("m", Some(&broken)).is_err());
+        let plain = r#"{"<pad>":0,"|":1,"H":2,"I":3}"#;
+        std::fs::write(dir.join("vocab.json"), plain).unwrap();
+        let vocabulary = Vocabulary::load("m", Some(&broken)).unwrap();
+        assert_eq!(vocabulary.id("<pad>"), Some(0));
+        assert_eq!(vocabulary.decode(&[2, 3, 1, 0, 2, 3, 1]).unwrap(), "HI HI");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

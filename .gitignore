@@ -8,6 +8,8 @@
 /models/*.onnx.data
 /models/*.bin
 
+__pycache__/
+
 # IDE and OS files
 .DS_Store
 .idea/
