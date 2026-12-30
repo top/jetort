@@ -42,6 +42,16 @@ fn default_log_level() -> String {
     "info".to_string()
 }
 
+/// Which token states an embedding is made of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pooling {
+    #[default]
+    Mean,
+    Cls,
+    Last,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
@@ -79,14 +89,14 @@ pub struct ModelConfig {
 
     /// Explicit task/paradigm ("auto", "decision", "rerank", "embedding", "classification", "asr")
     #[serde(default, alias = "type")]
-    pub task: Option<crate::engine::task::ModelTask>,
+    pub task: Option<crate::task::ModelTask>,
 
     /// Optional decision-model protocol. This is intentionally configured in
     /// config.yaml rather than discovered from files beside the ONNX graph.
     /// Supported values are contract families such as "gliclass",
     /// "openjev", "candidate_logits", and "d1".
     #[serde(default, alias = "decision-contract", alias = "decision_type")]
-    pub decision_contract: Option<crate::engine::task::DecisionContract>,
+    pub decision_contract: Option<crate::task::DecisionContract>,
 
     /// Load this model during startup after all TensorRT cache compilation completes.
     #[serde(default = "default_true")]
@@ -95,6 +105,10 @@ pub struct ModelConfig {
     /// Path to tokenizer or vocabulary file (optional, automatically inferred from HF cache)
     #[serde(default, alias = "tokenizer", alias = "vocab_path", alias = "vocab")]
     pub tokenizer_path: Option<String>,
+
+    /// How an embedding model's token states become one vector. Defaults to `mean`.
+    #[serde(default)]
+    pub pooling: Option<Pooling>,
 
     /// Optional audio sample rate override for TTS models (auto-detected from config.json when omitted).
     #[serde(default)]
@@ -200,7 +214,7 @@ pub struct ModelConfig {
     pub session_pool_size: usize,
 
     /// Base configuration directory (populated at load time for relative path resolution)
-    #[serde(skip)]
+    #[serde(default)]
     pub config_dir: Option<PathBuf>,
 }
 
@@ -213,14 +227,14 @@ fn default_session_pool_size() -> usize {
 /// Adaptive concurrency default: 1 on tight unified-memory devices (<24 GB) or CPU-only,
 /// 2 when CUDA/TensorRT is compiled with ample memory. Never above [`CONCURRENCY_CAP`].
 pub fn default_concurrency_limit() -> usize {
-    if crate::engine::memory::is_tegra_unified_memory() {
-        let total_mb = crate::engine::memory::get_memory_snapshot().system_total_mb;
+    if crate::memory::is_tegra_unified_memory() {
+        let total_mb = crate::memory::get_memory_snapshot().system_total_mb;
         if total_mb > 0.0 && total_mb < 24_000.0 {
             return 1;
         }
     }
     if cfg!(feature = "cuda") || cfg!(feature = "tensorrt") {
-        let total_mb = crate::engine::memory::get_memory_snapshot().system_total_mb;
+        let total_mb = crate::memory::get_memory_snapshot().system_total_mb;
         if total_mb > 0.0 && total_mb < 12_000.0 {
             1
         } else {
@@ -277,6 +291,15 @@ impl ModelConfig {
     /// Context length. `pad_seq_len` is a separate static-shape hint and is not a context.
     pub fn effective_n_ctx(&self) -> Option<usize> {
         self.n_ctx.filter(|&v| v > 0)
+    }
+
+    /// Name shown to clients: the alias, if there is one.
+    pub fn public_name(&self) -> &str {
+        let alias = self
+            .alias
+            .as_deref()
+            .filter(|alias| !alias.trim().is_empty());
+        alias.unwrap_or(&self.name)
     }
 
     pub fn effective_concurrency(&self) -> usize {
@@ -365,7 +388,7 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::task::DecisionContract;
+    use crate::task::DecisionContract;
 
     #[test]
     fn decision_contract_is_optional_and_yaml_configured() {
@@ -381,7 +404,7 @@ models:
         .unwrap();
         assert_eq!(
             config.models[0].task,
-            Some(crate::engine::task::ModelTask::Decision)
+            Some(crate::task::ModelTask::Decision)
         );
         assert_eq!(
             config.models[0].decision_contract,

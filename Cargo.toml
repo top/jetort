@@ -7,11 +7,10 @@ authors = ["JetOrt Contributors"]
 license = "MIT"
 
 [features]
-default = ["cuda", "tensorrt", "coreml", "directml"]
+default = ["cuda", "tensorrt", "coreml"]
 cuda = ["ort/cuda"]
 tensorrt = ["ort/tensorrt"]
 coreml = ["ort/coreml"]
-directml = ["ort/directml"]
 
 [dependencies]
 # Web framework and async runtime
